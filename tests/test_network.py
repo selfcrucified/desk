@@ -49,8 +49,9 @@ class NetworkTests(unittest.TestCase):
             self.assertFalse(bad.physical_up)
         self.assertEqual(vpn_state([nic(name="WireGuard",oper_status=2)]),"адаптер DOWN")
         self.assertEqual(vpn_state([nic(description="WireGuard Tunnel")]),"адаптер UP")
-        self.assertEqual(vpn_state([]),"не определён")
+        self.assertEqual(vpn_state([]),"выключен")
         self.assertEqual(vpn_state(None),"не определён")
+        self.assertEqual(vpn_state([nic(name="Ethernet")]), "выключен")
 
     def test_widget_format_distinguishes_zero_unknown_and_os_hint(self):
         s=Snapshot(network="internet",rx_mbps=1.75,tx_mbps=0)
