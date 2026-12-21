@@ -5,11 +5,13 @@ from ctypes import wintypes as W
 import os
 import threading
 import time
+from .personalization import HOTKEYS, DEFAULT_HOTKEY, HotkeyBinding
 
 IS_WINDOWS = os.name == "nt"
 CLASS_NAME = "DeskBlackIceLauncher_01"
 WM_OPEN_DESK = 0x8002
 WM_TRAY = 0x8001
+WM_CHANGE_HOTKEY = 0x8003
 
 if IS_WINDOWS:
     user = C.WinDLL("user32", use_last_error=True)
@@ -109,7 +111,7 @@ def single_instance():
     return mutex
 
 class Tray:
-    def __init__(self, events, icon):
+    def __init__(self, events, icon, hotkey_preference=DEFAULT_HOTKEY):
         self.events = events
         self.icon = str(icon)
         self.hwnd = None
@@ -117,6 +119,8 @@ class Tray:
         self.thread = None
         self.has_icon = False
         self.hotkey = None
+        self.hotkey_key = None
+        self.hotkey_preference = hotkey_preference
 
     def start(self):
         if not IS_WINDOWS:
@@ -124,6 +128,11 @@ class Tray:
             return
         self.thread = threading.Thread(target=self._loop, name="desk-win32", daemon=True)
         self.thread.start()
+
+    def request_hotkey(self, key, token):
+        if not IS_WINDOWS or key not in HOTKEYS or not self.ready.is_set() or not self.hwnd:
+            return False
+        return bool(post(self.hwnd, WM_CHANGE_HOTKEY, list(HOTKEYS).index(key), token))
 
     def stop(self):
         if IS_WINDOWS and self.hwnd:
@@ -136,6 +145,13 @@ class Tray:
         icon = None
         registered = False
         created_msg = reg_msg("TaskbarCreated")
+        binding = HotkeyBinding()
+        def register_key(ident,mod,vk):
+            return bool(register_hotkey(self.hwnd,ident,mod,vk))
+        def unregister_key(ident):
+            return bool(unregister_hotkey(self.hwnd,ident))
+        def sync_hotkey():
+            self.hotkey_key,self.hotkey=binding.key,binding.label
 
         def menu():
             m = popup()
@@ -169,7 +185,16 @@ class Tray:
                     menu()
                 return 0
             if msg == 0x0312:
-                self.events.put("toggle")
+                if binding.accepts(wp,lp):
+                    self.events.put("toggle")
+                return 0
+            if msg == WM_CHANGE_HOTKEY:
+                keys=list(HOTKEYS)
+                if 0<=wp<len(keys):
+                    key=keys[wp]
+                    ok=binding.change(key,register_key,unregister_key)
+                    sync_hotkey()
+                    self.events.put(("hotkey-result",lp,ok,key))
                 return 0
             if msg == WM_OPEN_DESK:
                 self.events.put("show")
@@ -181,7 +206,7 @@ class Tray:
                 if self.has_icon:
                     icon_notify(2, C.byref(nid))
                     self.has_icon = False
-                unregister_hotkey(hwnd, 1)
+                binding.close(unregister_key)
                 destroy(hwnd)
                 return 0
             if msg == 0x0002:
@@ -204,10 +229,8 @@ class Tray:
             nid.uFlags, nid.uCallbackMessage, nid.hIcon = 7, WM_TRAY, icon
             nid.szTip = "DESK. — открыть панель"
             add_icon()
-            if register_hotkey(self.hwnd, 1, 0x4002, 0x20):
-                self.hotkey = "Ctrl + Space"
-            elif register_hotkey(self.hwnd, 1, 0x4003, 0x20):
-                self.hotkey = "Ctrl + Alt + Space"
+            binding.startup(self.hotkey_preference,register_key,unregister_key)
+            sync_hotkey()
             self.ready.set()
             self.events.put("tray-ready")
             msg = W.MSG()
@@ -221,7 +244,7 @@ class Tray:
             if self.hwnd:
                 if self.has_icon:
                     icon_notify(2, C.byref(nid))
-                unregister_hotkey(self.hwnd, 1)
+                binding.close(unregister_key)
                 # If the message loop failed without WM_DESTROY.
                 destroy(self.hwnd)
             if icon:
@@ -230,6 +253,7 @@ class Tray:
                 unregister(CLASS_NAME, instance)
             self.hwnd = None
             self.has_icon = False
+            self.hotkey_key=self.hotkey=None
 
 class Metrics:
     def __init__(self):

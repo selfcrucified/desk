@@ -12,7 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import VERSION, PUBLISHER
-from .core import Config, Item, SETTINGS, auto_target, defaults, dispatch, new_id, system_items, builtin_web_items, scene_items, walk_index, windows_app_roots
+from .core import Config, Item, SETTINGS, auto_target, defaults, dispatch, new_id, system_items, builtin_web_items, scene_items, favorite_items, toggle_pin, walk_index, windows_app_roots
 from .win import Metrics, Tray, IS_WINDOWS
 from .network import RateSampler, NetworkReading, NETWORK_KEYS
 from .search import parse_query, scoped_catalog, search_with_info, SCOPE_LABELS
@@ -23,6 +23,7 @@ from .scenarios import build_plan, run_plan, run_workspace, plan_preview, resolv
 from .workspaces import layout_preview
 from .command_ui import prompt_command
 from .quicktools import query_tool
+from .panel_ui import PanelSettings
 from .windowing import ACTIONS as WINDOW_ACTIONS, list_windows, perform, build_layout, monitor_workarea, apply_layout, inspect_window, inspect_with_image, place_window, LayoutResult
 from .window_ui import WindowLayoutDialog, window_label
 
@@ -53,6 +54,9 @@ class Desk:
         self.network_busy = False
         self.network_generation = 0
         self.settings_window = None
+        self.panel_dialog = None
+        self.pending_hotkey = None
+        self.hotkey_token = 0
         self.closing = False
         self.scene_running = False
         self.scene_cancel = threading.Event()
@@ -65,7 +69,7 @@ class Desk:
             self.loading_error = str(exc)
         self.family = next((f for f in ("Inter Variable", "Inter", "Segoe UI") if f in font.families(root)), "TkDefaultFont")
         self.scale = max(.75, min(2.5, root.winfo_fpixels("1i") / 96))
-        self.tray = Tray(self.events, ASSETS / "desk.ico")
+        self.tray = Tray(self.events, ASSETS / "desk.ico", self.config.panel.hotkey)
         self.tray.start()
         self._build()
         self.reindex()
@@ -103,6 +107,8 @@ class Desk:
             pass
         r.protocol("WM_DELETE_WINDOW", self.hide)
         r.bind("<Escape>", lambda e: self.hide())
+        for number in range(1,10):
+            r.bind(f"<Alt-KeyPress-{number}>",lambda _e,n=number:self.quick_slot(n))
         outer = tk.Frame(r, bg=BG, padx=self.px(24), pady=self.px(18))
         outer.pack(fill="both", expand=True, padx=1, pady=1)
         outer.grid_columnconfigure(0, weight=1)
@@ -143,7 +149,8 @@ class Desk:
 
         self.body = tk.Frame(outer, bg=BG)
         self.body.grid(row=2, column=0, sticky="nsew")
-        self.pages = tk.Frame(self.body, bg=BG, height=self.px(245))
+        self.page_height=self.px(245)
+        self.pages = tk.Frame(self.body, bg=BG, height=self.page_height)
         self.pages.pack(fill="both", expand=True)
         self.pages.pack_propagate(False)
 
@@ -256,6 +263,12 @@ class Desk:
         if not hasattr(self, "quick"):
             return
         query = self.query.get().strip()
+        height=self.px(245 if query else {3:175,6:245,9:325}[self.config.panel.cards])
+        if height!=self.page_height:
+            self.page_height=height
+            self.pages.configure(height=height)
+            if self.root.winfo_width()>1:
+                self.resize_to_content()
         self.tool_result = query_tool(query)
         scope, terms = parse_query(query)
         windows = []
@@ -319,17 +332,17 @@ class Desk:
             self.quick.pack(fill="both", expand=True)
             for child in self.cards.winfo_children():
                 child.destroy()
-            for i, item in enumerate([x for x in scene_items(self.config.scenes) + self.config.items if x.pinned][:6]):
+            for i, item in enumerate(self.visible_favorites()):
                 card = tk.Frame(self.cards, bg=SURFACE, highlightthickness=1,
                                 highlightbackground=BORDER, cursor="hand2")
                 card.grid(row=i//3, column=i%3, sticky="nsew", padx=self.px(4), pady=self.px(4))
                 card.grid_columnconfigure(0, weight=1)
-                title = self.label(card, item.name, FG, 13, SURFACE, "bold", anchor="w")
+                title = self.label(card, self.clip_text(item.name,120,13,"bold"), FG, 13, SURFACE, "bold", anchor="w")
                 title.grid(row=0, column=0, sticky="ew", padx=self.px(12), pady=(self.px(11), 0))
                 resolved = item.kind != "auto" or auto_target(item, self.apps)
-                subtitle = self.label(card, item.detail or "Команда", MUTED if resolved else DIM, 9, SURFACE, anchor="w")
+                subtitle = self.label(card, self.clip_text((item.detail or "Команда") if resolved else "Указать путь",125,9), MUTED if resolved else DIM, 9, SURFACE, anchor="w")
                 subtitle.grid(row=1, column=0, sticky="ew", padx=self.px(12), pady=(self.px(4), self.px(10)))
-                marker = self.label(card, "↗" if resolved else "+", RED, 11, SURFACE)
+                marker = self.label(card, f"Alt+{i+1}", RED, 9, SURFACE)
                 marker.grid(row=0, column=1, sticky="e", padx=self.px(10))
                 def hover(on, c=card, labels=(title, subtitle, marker)):
                     bg = HOVER if on else SURFACE
@@ -340,16 +353,17 @@ class Desk:
                     widget.bind("<Enter>", lambda e, func=hover: func(True))
                     widget.bind("<Leave>", lambda e, func=hover: func(False))
                     widget.bind("<Button-1>", lambda e, a=item: self.activate(a))
+                    widget.bind("<Button-3>", lambda e, a=item: self.card_menu(e,a))
             for child in self.recent_line.winfo_children():
                 child.destroy()
             by_id = {i.id:i for i in self.catalog()}
             recent = [by_id[i] for i in self.config.recent if i in by_id][:3]
-            if recent:
+            if recent and self.config.panel.recent:
                 self.label(self.recent_line, "Недавние", DIM, 9).pack(side="left", padx=(0, self.px(8)))
                 for item in recent:
                     self.button(self.recent_line, item.name[:18], lambda a=item: self.activate(a), size=9).pack(side="left", padx=self.px(3))
             else:
-                self.label(self.recent_line, "↑ ↓  выбрать    ·    Enter  открыть", DIM, 9).pack(side="left")
+                self.label(self.recent_line, f"Alt+1…{self.config.panel.cards} — карточки · Ctrl+P — закрепить", DIM, 9).pack(side="left")
 
     def copy_tool(self):
         result = self.tool_result
@@ -377,45 +391,63 @@ class Desk:
                 text = "Enter — переключить · ПКМ — расположение и состояние"
             elif item.prompt_args:
                 text = "При запуске будут запрошены параметры · " + item.target
+            if item.kind not in ("window","scene","system"):
+                text += " · Ctrl+P — закрепить"
             self.result_detail.configure(text=text[:98])
         else:
             self.result_detail.configure(text="")
 
-    def pin_selected(self):
-        selected = self.result_box.curselection()
-        if not self.query.get().strip() or not selected or selected[0] >= len(self.results):
+    def visible_favorites(self):
+        return favorite_items(self.config)[:self.config.panel.cards]
+
+    def clip_text(self,text,width,size,weight="normal"):
+        value=" ".join(str(text).split())
+        measure=font.Font(root=self.root,font=self.ft(size,weight)).measure
+        limit=self.px(width)
+        if measure(value)<=limit:
+            return value
+        lo,hi=0,len(value)
+        while lo<hi:
+            mid=(lo+hi+1)//2
+            if measure(value[:mid]+"…")<=limit:
+                lo=mid
+            else:
+                hi=mid-1
+        return value[:lo]+"…"
+
+    def quick_slot(self,number):
+        if (self.query.get().strip() or self.root.grab_current() is not None or
+                (self.settings_window and self.settings_window.winfo_exists())):
             return "break"
-        item = self.results[selected[0]]
-        if item.kind == "scene":
-            previous = self.config.scenes[:]
-            current = next((scene for scene in previous if scene.id == item.id), None)
-            if current is None:
-                return "break"
-            record = replace(current, pinned=not current.pinned)
-            self.config.scenes = ([record] + [s for s in previous if s.id != item.id]) if record.pinned else [record if s.id == item.id else s for s in previous]
-            if not self.save():
-                self.config.scenes = previous
-            else:
-                self.status(("Закреплено: " if record.pinned else "Откреплено: ") + record.name)
-        elif item.kind == "system":
-            previous = self.config.items[:]
-            saved = next((i for i in previous if i.id == item.id), None)
-            pinned = not (saved and saved.pinned)
-            record = replace(saved or item, pinned=pinned)
-            if pinned:
-                self.config.items = [record] + [i for i in previous if i.id != item.id]
-            elif saved:
-                self.config.items = [record if i.id == item.id else i for i in previous]
-            if not self.save():
-                self.config.items = previous
-            else:
-                self.status(("Закреплено: " if pinned else "Откреплено: ") + record.name)
+        cards=self.visible_favorites()
+        if 1<=number<=len(cards):
+            self.activate(cards[number-1])
+        return "break"
+
+    def pin_item(self,item):
+        previous=(self.config.items[:],self.config.scenes[:],self.config.panel)
+        try:
+            pinned=toggle_pin(self.config,item)
+        except ValueError as exc:
+            self.status(str(exc),True)
+            return
+        if pinned is None:
+            return
+        if not self.save():
+            self.config.items,self.config.scenes,self.config.panel=previous
         else:
-            return "break"
+            self.status(("Закреплено: " if pinned else "Откреплено: ")+item.name)
         self.render()
-        for i, result in enumerate(self.results):
-            if result.id == item.id:
-                self.result_box.selection_clear(0, "end")
+
+    def pin_selected(self):
+        selected=self.result_box.curselection()
+        if not self.query.get().strip() or not selected or selected[0]>=len(self.results):
+            return "break"
+        item=self.results[selected[0]]
+        self.pin_item(item)
+        for i,result in enumerate(self.results):
+            if result.id==item.id:
+                self.result_box.selection_clear(0,"end")
                 self.result_box.selection_set(i)
                 self.result_box.activate(i)
                 self.result_box.see(i)
@@ -423,12 +455,21 @@ class Desk:
                 break
         return "break"
 
+    def card_menu(self,event,item):
+        menu=tk.Menu(self.root,tearoff=False,bg=SURFACE,fg=FG,activebackground=DEEP,activeforeground=FG)
+        menu.add_command(label="Открепить: "+item.name[:50],command=lambda:self.pin_item(item))
+        menu.add_command(label="Панель и порядок…",command=lambda:self.open_panel_settings(self.root))
+        try:
+            menu.tk_popup(event.x_root,event.y_root)
+        finally:
+            menu.grab_release()
+
     def result_menu(self, event):
         if not self.results:
             return
         i = self.result_box.nearest(event.y)
         bounds = self.result_box.bbox(i)
-        if not bounds or not (bounds[1] <= event.y < bounds[1] + bounds[3]) or self.results[i].kind not in ("system", "scene", "window"):
+        if not bounds or not (bounds[1] <= event.y < bounds[1] + bounds[3]):
             return
         self.result_box.selection_clear(0, "end")
         self.result_box.selection_set(i)
@@ -628,6 +669,9 @@ class Desk:
         self.status(self.scene_status if self.scene_running else "Введи название, файловый путь или ключевое слово.")
 
     def hide(self):
+        if self.panel_dialog and self.panel_dialog.winfo_exists():
+            self.panel_dialog.lift()
+            return
         if self.window_dialog and self.window_dialog.winfo_exists():
             self.window_dialog.lift()
             return
@@ -750,7 +794,17 @@ class Desk:
                 elif kind == "index-error" and event[1] == self.generation:
                     self.pending_index = False
                     self.status("Ошибка индекса: " + event[2], True)
+                elif kind == "hotkey-result":
+                    self.hotkey_label.configure(text=self.tray.hotkey or "Трей")
+                    if self.pending_hotkey and self.pending_hotkey[0]==event[1]:
+                        callback=self.pending_hotkey[1]
+                        self.pending_hotkey=None
+                        callback(bool(event[2]))
                 elif kind == "tray-error":
+                    if self.pending_hotkey:
+                        callback=self.pending_hotkey[1]
+                        self.pending_hotkey=None
+                        callback(False)
                     self.hotkey_label.configure(text="Трей недоступен")
                     self.status("Трей недоступен: " + event[1], True)
                 elif kind == "network" and event[1] == self.network_generation:
@@ -819,6 +873,23 @@ class Desk:
                     messagebox.showerror("DESK.", event[1], parent=self.root)
         self.root.after(60 if self.root.state() != "withdrawn" else 180, self.poll)
 
+    def request_hotkey(self,key,callback):
+        if self.pending_hotkey is not None:
+            return False
+        self.hotkey_token+=1
+        token=self.hotkey_token
+        if not self.tray.request_hotkey(key,token):
+            return False
+        self.pending_hotkey=(token,callback)
+        return True
+
+    def open_panel_settings(self,parent):
+        if self.panel_dialog and self.panel_dialog.winfo_exists():
+            self.panel_dialog.lift()
+            return
+        dialog=PanelSettings(self,parent)
+        self.panel_dialog=dialog.window
+
     def open_settings(self, item=None):
         self.show()
         if self.settings_window and self.settings_window.winfo_exists():
@@ -875,6 +946,7 @@ class Settings:
                 wraplength=d.px(610), justify="left").pack(anchor="w", pady=d.px(10))
         d.label(w, "VPN / Zapret: укажи уже существующий ярлык, BAT/PS1 или имя задачи планировщика. DESK не меняет службы и сетевые настройки.", MUTED, 10,
                 wraplength=d.px(610), justify="left").pack(anchor="w", pady=(0,d.px(10)))
+        d.button(w,"Панель и клавиши…",lambda:d.open_panel_settings(w)).pack(anchor="w",pady=(0,d.px(8)))
         bottom = tk.Frame(w, bg=BG)
         bottom.pack(fill="x")
         d.button(bottom, "Обновить индекс", d.reindex).pack(side="left")
@@ -1002,7 +1074,7 @@ class Settings:
         tk.Checkbutton(ed,text="Запрашивать параметры при запуске (EXE)",variable=prompt_args,bg=BG,fg=FG,
                        activebackground=BG,activeforeground=FG,selectcolor=RAISED,font=d.ft(10),
                        highlightthickness=0).grid(row=7,column=1,sticky="w",pady=(d.px(4),0))
-        tk.Checkbutton(ed,text="Закрепить (первые 6 на главной)",variable=pinned,bg=BG,fg=FG,
+        tk.Checkbutton(ed,text="Закрепить на главной",variable=pinned,bg=BG,fg=FG,
                        activebackground=BG,activeforeground=FG,selectcolor=RAISED,font=d.ft(10),
                        highlightthickness=0).grid(row=8,column=1,sticky="w",pady=d.px(8))
         d.label(ed, "open — файл/папка/ярлык · url — сайт\ncommand — EXE/BAT/PS1 · task — существующая задача\nsystem — встроенная страница Windows (через поиск sys:)\nauto — поиск названия ярлыка; аргументы: [\"-x\", \"значение\"]\nПараметр — отдельная строка в JSON: [\"{файл}\"]", DIM, 9,

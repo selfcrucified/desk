@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import stat
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urlparse
 from typing import Iterable
@@ -17,6 +17,7 @@ from .system_actions import ACTIONS, open_action
 from .widgets import DEFAULT_WIDGETS, WIDGET_REVISION, validate_widgets, upgrade_widgets, normalize_drive
 from .scenarios import Scene, validate_scenes
 from .parameters import parameter_names
+from .personalization import PanelPrefs, ordered_pins
 
 HOME = Path.home()
 SETTINGS = Path(os.environ.get("LOCALAPPDATA", str(HOME / ".config"))) / "DESK" / "config.json"
@@ -95,6 +96,7 @@ class Config:
     widgets: list[str] = field(default_factory=lambda: list(DEFAULT_WIDGETS))
     disk_drive: str = field(default_factory=lambda: normalize_drive(os.getenv("SystemDrive", "C:")))
     scenes: list[Scene] = field(default_factory=list)
+    panel: PanelPrefs = field(default_factory=PanelPrefs)
 
     @classmethod
     def load(cls, path=SETTINGS):
@@ -115,14 +117,16 @@ class Config:
         widgets = upgrade_widgets(data.get("widgets", list(DEFAULT_WIDGETS)), data.get("widget_revision"))
         disk_drive = normalize_drive(data.get("disk_drive", os.getenv("SystemDrive", "C:")))
         scenes = validate_scenes(data.get("scenes", []), {x.id for x in items})
-        return cls(items, roots, recent[:20], widgets, disk_drive, scenes)
+        panel = PanelPrefs.from_dict(data.get("panel", {}))
+        return cls(items, roots, recent[:20], widgets, disk_drive, scenes, panel)
 
     def save(self, path=SETTINGS):
         path.parent.mkdir(parents=True, exist_ok=True)
         data = {"schema": 1, "items": [asdict(x) for x in self.items],
                 "roots": self.roots, "recent": self.recent[:20],
                 "widgets": validate_widgets(self.widgets), "widget_revision": WIDGET_REVISION, "disk_drive": normalize_drive(self.disk_drive),
-                "scenes": [asdict(s) for s in validate_scenes([asdict(s) for s in self.scenes], {i.id for i in self.items})]}
+                "scenes": [asdict(s) for s in validate_scenes([asdict(s) for s in self.scenes], {i.id for i in self.items})],
+                "panel": asdict(PanelPrefs.from_dict(asdict(self.panel)))}
         for item in self.items:
             parameter_names(item)
         # Atomic replacement; interrupted saves leave the old config intact.
@@ -140,6 +144,34 @@ class Config:
     def remember(self, id):
         self.recent = [id] + [x for x in self.recent if x != id]
         self.recent = self.recent[:20]
+
+def favorite_items(config):
+    return ordered_pins(scene_items(config.scenes)+config.items,config.panel)
+
+
+def toggle_pin(config,item):
+    """Pin only an existing catalog result. Indexed paths become explicit saved actions."""
+    order=[i.id for i in favorite_items(config)]
+    if item.kind == "scene":
+        current=next((x for x in config.scenes if x.id==item.id),None)
+        if current is None:
+            return None
+        pinned=not current.pinned
+        record=replace(current,pinned=pinned)
+        config.scenes=([record]+[s for s in config.scenes if s.id!=item.id]) if pinned else [
+            record if s.id==item.id else s for s in config.scenes]
+    elif item.kind in KINDS and item.kind!="internal":
+        current=next((x for x in config.items if x.id==item.id),None)
+        pinned=not (current and current.pinned)
+        record=Item.from_dict(asdict(replace(current or item,pinned=pinned)))
+        config.items=([record]+[i for i in config.items if i.id!=item.id]) if pinned else [
+            record if i.id==item.id else i for i in config.items]
+    else:
+        return None
+    order=[i for i in order if i!=item.id]
+    config.panel=replace(config.panel,order=tuple(([item.id]+order) if pinned else order))
+    return pinned
+
 
 def new_id():
     return "user-" + uuid.uuid4().hex

@@ -173,6 +173,62 @@ class WindowsUiTests(unittest.TestCase):
         self.assertNotEqual(d.config.scenes[0].id,original.id)
         manager.window.destroy()
 
+    def test_pin_indexed_file_and_nine_card_preferences(self):
+        from deskapp.core import Item,favorite_items
+        from deskapp.panel_ui import PanelSettings
+        from deskapp.personalization import HOTKEYS
+        d=self.desk
+        item=Item("path:test","Personal file","open","C:/sample.txt","Файл")
+        d.files=[item]
+        d.query.set("file:personal")
+        d.pin_selected()
+        self.assertEqual(favorite_items(d.config)[0].id,item.id)
+        self.assertTrue(next(x for x in d.config.items if x.id==item.id).pinned)
+        d.config.items.extend([Item("extra-"+str(i),"Extra "+str(i),"open","C:/test",pinned=True) for i in range(3)])
+        d.query.set("")
+        d.tray.hotkey_key="ctrl-space"
+        d.tray.hotkey=HOTKEYS["ctrl-space"][0]
+        dlg=PanelSettings(d,self.root)
+        dlg.cards.set(9)
+        dlg.recent.set(False)
+        dlg.move(1)
+        dlg.save()
+        self.assertEqual(d.config.panel.cards,9)
+        self.assertFalse(d.config.panel.recent)
+        self.assertEqual(len(d.cards.winfo_children()),9)
+        self.assertEqual(sorted(set(int(c.grid_info()["row"]) for c in d.cards.winfo_children())),[0,1,2])
+        self.assertEqual(d.page_height,d.px(325))
+        with patch.object(d,"activate") as activate:
+            d.quick_slot(1)
+            activate.assert_called_once_with(d.visible_favorites()[0])
+            d.query.set("NOTES")
+            d.quick_slot(1)
+            self.assertEqual(activate.call_count,1)
+        d.query.set("file:personal")
+        d.pin_selected()
+        self.assertNotIn(item.id,[i.id for i in favorite_items(d.config)])
+
+    def test_panel_hotkey_conflict_does_not_save_other_changes(self):
+        from deskapp.panel_ui import PanelSettings
+        from deskapp.personalization import HOTKEYS
+        d=self.desk
+        prior=d.config.panel
+        d.tray.hotkey_key=prior.hotkey
+        d.tray.hotkey=HOTKEYS[prior.hotkey][0]
+        dlg=PanelSettings(d,self.root)
+        dlg.cards.set(9)
+        dlg.hotkey.set(HOTKEYS["ctrl-alt-d"][0])
+        def rejected(key,callback):
+            self.assertEqual(key,"ctrl-alt-d")
+            callback(False)
+            return True
+        with patch.object(d,"request_hotkey",side_effect=rejected):
+            dlg.save()
+        self.assertEqual(d.config.panel,prior)
+        self.assertIn("занята",dlg.notice.cget("text"))
+        self.assertTrue(dlg.window.winfo_exists())
+        dlg.close()
+
     def test_workspace_editor_saves_explicit_bindings(self):
         from deskapp.scenario_ui import ScenarioSettings,SceneEditor
         from deskapp.workspace_ui import WorkspaceEditor
