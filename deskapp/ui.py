@@ -1,0 +1,626 @@
+"""DESK Black Ice launcher interface. No third-party UI toolkit."""
+from __future__ import annotations
+
+import json
+import queue
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, font, messagebox, ttk
+from dataclasses import replace
+from pathlib import Path
+
+from . import VERSION
+from .core import Config, Item, SETTINGS, auto_target, defaults, dispatch, new_id, search, walk_index, windows_app_roots
+from .win import Metrics, Tray, IS_WINDOWS, vpn_adapter_status
+
+BG = "#050505"
+SURFACE = "#111111"
+RAISED = "#202020"
+HOVER = "#252525"
+BORDER = "#343434"
+FG = "#F5F5F5"
+MUTED = "#C4C4C4"
+DIM = "#777777"
+RED = "#DC646E"
+DEEP = "#9D404A"
+SUCCESS = "#80D5A2"
+ASSETS = Path(__file__).resolve().parents[1] / "assets"
+
+
+class Desk:
+    def __init__(self, root):
+        self.root = root
+        self.events = queue.Queue()
+        self.stop_index = threading.Event()
+        self.generation = 0
+        self.apps, self.files, self.results = [], [], []
+        self.pending_index = False
+        self.metrics = Metrics()
+        self.vpn = "не проверен"
+        self.last_vpn = 0
+        self.vpn_busy = False
+        self.settings_window = None
+        self.closing = False
+        self.loading_error = None
+        try:
+            self.config = Config.load()
+        except (ValueError, KeyError, OSError, TypeError) as exc:
+            self.config = Config()
+            self.loading_error = str(exc)
+        self.family = next((f for f in ("Inter Variable", "Inter", "Segoe UI") if f in font.families(root)), "TkDefaultFont")
+        self.scale = max(.75, min(2.5, root.winfo_fpixels("1i") / 96))
+        self.tray = Tray(self.events, ASSETS / "desk.ico")
+        self.tray.start()
+        self._build()
+        self.reindex()
+        self.poll()
+        self.update_status()
+        if self.loading_error:
+            self.status("Ошибка настроек; исходный файл не изменён.", True)
+            root.after(100, lambda: messagebox.showwarning("DESK.", "Не удалось прочитать настройки. Они не будут перезаписаны.\n\n" + self.loading_error, parent=root))
+
+    def px(self, n):
+        return round(n * self.scale)
+
+    def ft(self, size=11, weight="normal"):
+        return (self.family, size, weight)
+
+    def label(self, parent, text="", color=FG, size=11, bg=BG, weight="normal", **kw):
+        return tk.Label(parent, text=text, fg=color, bg=bg, font=self.ft(size, weight), **kw)
+
+    def button(self, parent, text, callback, *, primary=False, bg=SURFACE, size=10, **kw):
+        return tk.Button(parent, text=text, command=callback, fg=FG, bg=DEEP if primary else bg,
+                         activebackground="#AC4953" if primary else HOVER, activeforeground=FG,
+                         relief="flat", borderwidth=0, highlightthickness=0, cursor="hand2",
+                         font=self.ft(size), padx=self.px(11), pady=self.px(6), **kw)
+
+    def _build(self):
+        r = self.root
+        r.title("DESK.")
+        r.configure(bg=BORDER)
+        r.resizable(False, False)
+        r.overrideredirect(True)
+        r.attributes("-topmost", True)
+        try:
+            r.iconbitmap(str(ASSETS / "desk.ico"))
+        except tk.TclError:
+            pass
+        r.protocol("WM_DELETE_WINDOW", self.hide)
+        r.bind("<Escape>", lambda e: self.hide())
+        outer = tk.Frame(r, bg=BG, padx=self.px(24), pady=self.px(18))
+        outer.pack(fill="both", expand=True, padx=1, pady=1)
+        outer.grid_columnconfigure(0, weight=1)
+        top = tk.Frame(outer, bg=BG)
+        top.grid(row=0, column=0, sticky="ew")
+        brand = tk.Frame(top, bg=BG)
+        brand.pack(side="left")
+        self.label(brand, "DESK", size=26, weight="bold").pack(side="left")
+        self.label(brand, ".", color=RED, size=26, weight="bold").pack(side="left")
+        for w in (top, brand, *brand.winfo_children()):
+            w.bind("<ButtonPress-1>", self._drag_start)
+            w.bind("<B1-Motion>", self._drag_move)
+        self.button(top, "×", self.hide, bg=BG, size=18).pack(side="right")
+        self.button(top, "Настройки", self.open_settings, bg=BG).pack(side="right", padx=(0, self.px(6)))
+        self.hotkey_label = self.label(top, "горячая клавиша…", DIM, 9)
+        self.hotkey_label.pack(side="right", padx=self.px(8))
+
+        self.query = tk.StringVar()
+        bar = tk.Frame(outer, bg=BORDER, padx=1, pady=1)
+        bar.grid(row=1, column=0, sticky="ew", pady=(self.px(14), self.px(13)))
+        inner = tk.Frame(bar, bg=RAISED, padx=self.px(12), pady=self.px(10))
+        inner.pack(fill="x")
+        self.label(inner, "⌕", RED, 21, RAISED).pack(side="left", padx=(0, self.px(12)))
+        self.entry = tk.Entry(inner, textvariable=self.query, bg=RAISED, fg=FG,
+                              insertbackground=RED, font=self.ft(14), bd=0, highlightthickness=0,
+                              selectbackground=DEEP, selectforeground=FG)
+        self.entry.pack(side="left", fill="x", expand=True, ipady=self.px(5))
+        self.label(inner, "ESC", DIM, 9, RAISED).pack(side="right")
+        self.entry.bind("<FocusIn>", lambda e: bar.configure(bg=RED))
+        self.entry.bind("<FocusOut>", lambda e: bar.configure(bg=BORDER))
+        self.entry.bind("<Down>", lambda e: self.move(1))
+        self.entry.bind("<Up>", lambda e: self.move(-1))
+        self.entry.bind("<Return>", lambda e: self.activate_selected())
+        self.query.trace_add("write", lambda *_: self.render())
+
+        self.body = tk.Frame(outer, bg=BG)
+        self.body.grid(row=2, column=0, sticky="nsew")
+        self.pages = tk.Frame(self.body, bg=BG, height=self.px(245))
+        self.pages.pack(fill="both", expand=True)
+        self.pages.pack_propagate(False)
+
+        self.quick = tk.Frame(self.pages, bg=BG)
+        line = tk.Frame(self.quick, bg=BG)
+        line.pack(fill="x", pady=(0, self.px(8)))
+        self.label(line, "Быстрый доступ", MUTED, 10).pack(side="left")
+        self.label(line, "Введи название файла или программы", DIM, 9).pack(side="right")
+        self.cards = tk.Frame(self.quick, bg=BG)
+        self.cards.pack(fill="x")
+        for c in range(3):
+            self.cards.grid_columnconfigure(c, weight=1, uniform="cards")
+        self.recent_line = tk.Frame(self.quick, bg=BG)
+        self.recent_line.pack(fill="x", pady=(self.px(12), 0))
+
+        self.list_panel = tk.Frame(self.pages, bg=BG)
+        self.result_caption = self.label(self.list_panel, "", MUTED, 10)
+        self.result_caption.pack(anchor="w", pady=(0, self.px(7)))
+        list_frame = tk.Frame(self.list_panel, bg=BORDER, padx=1, pady=1)
+        list_frame.pack(fill="both", expand=True)
+        self.result_box = tk.Listbox(list_frame, activestyle="none", bg=SURFACE, fg=FG, bd=0,
+                                     highlightthickness=0, selectbackground=DEEP,
+                                     selectforeground=FG, font=self.ft(11), exportselection=False,
+                                     height=6)
+        self.result_box.pack(side="left", fill="both", expand=True)
+        scrollbar = tk.Scrollbar(list_frame, command=self.result_box.yview, bg=RAISED,
+                                 troughcolor=BG, relief="flat", width=self.px(10))
+        scrollbar.pack(side="right", fill="y")
+        self.result_box.configure(yscrollcommand=scrollbar.set)
+        self.result_box.bind("<<ListboxSelect>>", lambda e: self.show_detail())
+        self.result_box.bind("<Double-Button-1>", lambda e: self.activate_selected())
+        self.result_box.bind("<Return>", lambda e: self.activate_selected())
+        self.result_detail = self.label(self.list_panel, "", DIM, 9, anchor="w", justify="left")
+        self.result_detail.pack(fill="x", pady=(self.px(6), 0))
+
+        tk.Frame(outer, bg=BORDER, height=1).grid(row=3, column=0, sticky="ew", pady=(self.px(10), self.px(10)))
+        footer = tk.Frame(outer, bg=BG)
+        footer.grid(row=4, column=0, sticky="ew")
+        self.metric_label = self.label(footer, "CPU — · RAM —", MUTED, 10)
+        self.metric_label.pack(side="left")
+        self.vpn_label = self.label(footer, "VPN: —", DIM, 10)
+        self.vpn_label.pack(side="right")
+        self.notice = self.label(outer, "", DIM, 9, anchor="w", justify="left")
+        self.notice.grid(row=5, column=0, sticky="ew", pady=(self.px(7), 0))
+        outer.grid_columnconfigure(0, minsize=self.px(620))
+        self.render()
+        r.update_idletasks()
+        self._center()
+        self.show()
+        self.entry.focus_force()
+
+    def _center(self):
+        r = self.root
+        r.update_idletasks()
+        w, h = r.winfo_reqwidth(), r.winfo_reqheight()
+        x = max(0, (r.winfo_screenwidth() - w) // 2)
+        y = max(0, (r.winfo_screenheight() - h) // 3)
+        r.geometry(f"{w}x{h}+{x}+{y}")
+
+    def _drag_start(self, event):
+        self.drag_origin = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
+
+    def _drag_move(self, event):
+        if hasattr(self, "drag_origin"):
+            x, y = event.x_root - self.drag_origin[0], event.y_root - self.drag_origin[1]
+            self.root.geometry(f"+{max(0,x)}+{max(0,y)}")
+
+    def status(self, text, error=False):
+        self.notice.configure(text=text[:100], fg=RED if error else DIM)
+
+    def save(self):
+        if self.loading_error:
+            self.status("Сохранение заблокировано: исправь config.json.", True)
+            return False
+        try:
+            self.config.save()
+            return True
+        except OSError as exc:
+            self.status("Ошибка сохранения: " + str(exc), True)
+            return False
+
+    def catalog(self):
+        return self.config.items + self.apps + self.files
+
+    def render(self):
+        if not hasattr(self, "quick"):
+            return
+        query = self.query.get().strip()
+        if query:
+            self.quick.pack_forget()
+            self.list_panel.pack(fill="both", expand=True)
+            self.results = search(self.catalog(), query, self.config.recent)
+            self.result_box.delete(0, "end")
+            for item in self.results:
+                self.result_box.insert("end", f"  {item.name}   ·   {item.detail or item.kind}")
+            self.result_caption.configure(text=f"Найдено: {len(self.results)}" if self.results else "Ничего не найдено")
+            if self.results:
+                self.result_box.selection_set(0)
+                self.result_box.activate(0)
+            self.show_detail()
+        else:
+            self.list_panel.pack_forget()
+            self.quick.pack(fill="both", expand=True)
+            for child in self.cards.winfo_children():
+                child.destroy()
+            for i, item in enumerate([x for x in self.config.items if x.pinned][:6]):
+                card = tk.Frame(self.cards, bg=SURFACE, highlightthickness=1,
+                                highlightbackground=BORDER, cursor="hand2")
+                card.grid(row=i//3, column=i%3, sticky="nsew", padx=self.px(4), pady=self.px(4))
+                card.grid_columnconfigure(0, weight=1)
+                title = self.label(card, item.name, FG, 13, SURFACE, "bold", anchor="w")
+                title.grid(row=0, column=0, sticky="ew", padx=self.px(12), pady=(self.px(11), 0))
+                resolved = item.kind != "auto" or auto_target(item, self.apps)
+                subtitle = self.label(card, item.detail or "Команда", MUTED if resolved else DIM, 9, SURFACE, anchor="w")
+                subtitle.grid(row=1, column=0, sticky="ew", padx=self.px(12), pady=(self.px(4), self.px(10)))
+                marker = self.label(card, "↗" if resolved else "+", RED, 11, SURFACE)
+                marker.grid(row=0, column=1, sticky="e", padx=self.px(10))
+                def hover(on, c=card, labels=(title, subtitle, marker)):
+                    bg = HOVER if on else SURFACE
+                    c.configure(bg=bg, highlightbackground=RED if on else BORDER)
+                    for label in labels:
+                        label.configure(bg=bg)
+                for widget in (card, title, subtitle, marker):
+                    widget.bind("<Enter>", lambda e, func=hover: func(True))
+                    widget.bind("<Leave>", lambda e, func=hover: func(False))
+                    widget.bind("<Button-1>", lambda e, a=item: self.activate(a))
+            for child in self.recent_line.winfo_children():
+                child.destroy()
+            by_id = {i.id:i for i in self.catalog()}
+            recent = [by_id[i] for i in self.config.recent if i in by_id][:3]
+            if recent:
+                self.label(self.recent_line, "Недавние", DIM, 9).pack(side="left", padx=(0, self.px(8)))
+                for item in recent:
+                    self.button(self.recent_line, item.name[:18], lambda a=item: self.activate(a), size=9).pack(side="left", padx=self.px(3))
+            else:
+                self.label(self.recent_line, "↑ ↓  выбрать    ·    Enter  открыть", DIM, 9).pack(side="left")
+
+    def show_detail(self):
+        selected = self.result_box.curselection()
+        if selected and selected[0] < len(self.results):
+            item = self.results[selected[0]]
+            text = item.target if item.kind != "auto" else "Автопоиск по ярлыкам · можно указать путь вручную"
+            self.result_detail.configure(text=text[:98])
+        else:
+            self.result_detail.configure(text="")
+
+    def move(self, delta):
+        if not self.query.get().strip():
+            return "break"
+        if self.results:
+            selected = self.result_box.curselection()
+            i = (selected[0] + delta) if selected else 0
+            i = min(max(i, 0), len(self.results)-1)
+            self.result_box.selection_clear(0, "end")
+            self.result_box.selection_set(i)
+            self.result_box.activate(i)
+            self.result_box.see(i)
+            self.show_detail()
+        return "break"
+
+    def activate_selected(self):
+        selected = self.result_box.curselection()
+        if self.query.get().strip() and selected and selected[0] < len(self.results):
+            self.activate(self.results[selected[0]])
+        return "break"
+
+    def activate(self, item):
+        target = item
+        if item.kind == "auto":
+            target = auto_target(item, self.apps)
+            if not target:
+                self.open_settings(item)
+                return
+        if not IS_WINDOWS:
+            self.status("Запуск системных команд доступен только на Windows.", True)
+            return
+        # Script/task launches are explicit and shown before invocation; known built-in Task Manager is safe.
+        if target.kind in ("task", "command") and not (target.id == "tasks" and target.target == "taskmgr.exe" and not target.args):
+            if not messagebox.askyesno("Выполнить команду?", f"{target.name}\n{target.target}\n{' '.join(target.args)}", parent=self.root):
+                return
+        if target.kind == "open" and Path(target.target).suffix.casefold() in (".ps1", ".bat", ".cmd", ".exe", ".msi", ".vbs", ".js", ".py"):
+            if not messagebox.askyesno("Запустить файл?", target.target, parent=self.root):
+                return
+        def run():
+            try:
+                dispatch(target)
+                self.events.put(("launched", item.id))
+            except Exception as exc:
+                self.events.put(("launch-error", str(exc)))
+        threading.Thread(target=run, daemon=True).start()
+        self.status("Открываю: " + item.name)
+
+    def show(self):
+        if self.closing:
+            return
+        self.root.deiconify()
+        self.root.lift()
+        self.entry.focus_force()
+        if self.settings_window and self.settings_window.winfo_exists():
+            self.settings_window.lift()
+        self.status("Введи название, файловый путь или ключевое слово.")
+
+    def hide(self):
+        if self.settings_window and self.settings_window.winfo_exists():
+            self.settings_window.lift()
+            return
+        if not self.tray.hotkey and not self.tray.has_icon:
+            self.status("Нет доступной горячей клавиши или трея; окно нельзя скрыть.", True)
+            return
+        self.root.withdraw()
+        self.query.set("")
+
+    def reindex(self):
+        self.stop_index.set()
+        stop = threading.Event()
+        self.stop_index = stop
+        self.generation += 1
+        gen = self.generation
+        roots = list(self.config.roots)
+        self.pending_index = True
+        self.status("Обновляю индекс ярлыков и выбранных папок…")
+        def worker():
+            try:
+                apps = walk_index(windows_app_roots(), apps=True, stop=stop)
+                files = walk_index(roots, stop=stop)
+                if not stop.is_set():
+                    self.events.put(("indexed", gen, apps, files))
+            except Exception as exc:
+                if not stop.is_set():
+                    self.events.put(("index-error", gen, str(exc)))
+        threading.Thread(target=worker, daemon=True, name="desk-index").start()
+
+    def update_status(self):
+        if self.closing:
+            return
+        if self.root.state() != "withdrawn":
+            cpu, ram = self.metrics.read()
+            self.metric_label.configure(text=f"CPU {str(cpu)+'%' if cpu is not None else '—'}  ·  RAM {str(ram)+'%' if ram is not None else '—'}")
+            if not self.vpn_busy and time.monotonic() - self.last_vpn > 20:
+                self.vpn_busy = True
+                self.last_vpn = time.monotonic()
+                def work():
+                    self.events.put(("vpn", vpn_adapter_status()))
+                threading.Thread(target=work, daemon=True).start()
+        self.root.after(2000, self.update_status)
+
+    def poll(self):
+        if self.closing:
+            return
+        while True:
+            try:
+                event = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if event == "show":
+                self.show()
+            elif event == "toggle":
+                self.show() if self.root.state() == "withdrawn" else self.hide()
+            elif event == "settings":
+                self.show()
+                self.open_settings()
+            elif event == "exit":
+                self.exit()
+                return
+            elif event == "tray-ready":
+                self.hotkey_label.configure(text=self.tray.hotkey or "Трей")
+                if not self.tray.hotkey:
+                    self.status("Горячие клавиши заняты; открывай через трей.", True)
+            elif isinstance(event, tuple):
+                kind = event[0]
+                if kind == "indexed" and event[1] == self.generation:
+                    self.apps, self.files = event[2:]
+                    self.pending_index = False
+                    self.render()
+                    self.status(f"В индексе: {len(self.apps)} ярлыков · {len(self.files)} файлов и папок")
+                elif kind == "index-error" and event[1] == self.generation:
+                    self.pending_index = False
+                    self.status("Ошибка индекса: " + event[2], True)
+                elif kind == "tray-error":
+                    self.hotkey_label.configure(text="Трей недоступен")
+                    self.status("Трей недоступен: " + event[1], True)
+                elif kind == "vpn":
+                    self.vpn_busy = False
+                    self.vpn = event[1]
+                    self.vpn_label.configure(text="VPN: " + self.vpn,
+                                             fg=SUCCESS if self.vpn == "адаптер UP" else DIM)
+                elif kind == "launched":
+                    self.config.remember(event[1])
+                    self.save()
+                    self.render()
+                    self.hide()
+                elif kind == "launch-error":
+                    self.status("Не удалось открыть: " + event[1], True)
+                    messagebox.showerror("DESK.", event[1], parent=self.root)
+        self.root.after(60 if self.root.state() != "withdrawn" else 180, self.poll)
+
+    def open_settings(self, item=None):
+        self.show()
+        if self.settings_window and self.settings_window.winfo_exists():
+            self.settings_window.lift()
+            return
+        dialog = Settings(self, item)
+        self.settings_window = dialog.window
+
+    def exit(self):
+        self.closing = True
+        self.stop_index.set()
+        self.tray.stop()
+        self.root.destroy()
+
+
+class Settings:
+    def __init__(self, desk, item=None):
+        self.d = d = desk
+        self.w = self.window = tk.Toplevel(d.root)
+        w = self.w
+        w.title("DESK. · Настройки")
+        w.configure(bg=BG, padx=d.px(18), pady=d.px(16))
+        w.transient(d.root)
+        w.resizable(True, True)
+        w.geometry(f"{d.px(680)}x{d.px(570)}")
+        w.protocol("WM_DELETE_WINDOW", self.close)
+        w.bind("<Escape>", lambda e: self.close())
+        d.label(w, "Настройки", size=18, weight="bold").pack(anchor="w")
+        d.label(w, "Приложения, ярлыки, команды и поисковые папки", MUTED, 10).pack(anchor="w", pady=(0, d.px(12)))
+
+        lists = tk.Frame(w, bg=BG)
+        lists.pack(fill="both", expand=True)
+        lists.grid_columnconfigure(0, weight=1)
+        lists.grid_columnconfigure(1, weight=1)
+        lists.grid_rowconfigure(1, weight=1)
+        d.label(lists, "Команды", size=10).grid(row=0, column=0, sticky="w")
+        d.label(lists, "Папки для поиска", size=10).grid(row=0, column=1, sticky="w", padx=d.px(10))
+        self.commands = self.make_list(lists)
+        self.roots = self.make_list(lists)
+        self.commands.grid(row=1,column=0,sticky="nsew", pady=d.px(6))
+        self.roots.grid(row=1,column=1,sticky="nsew", padx=(d.px(10),0), pady=d.px(6))
+        buttons = tk.Frame(lists, bg=BG)
+        buttons.grid(row=2,column=0,sticky="ew")
+        d.button(buttons, "+ Добавить", lambda: self.edit()).pack(side="left")
+        d.button(buttons, "Изменить", self.edit_selected).pack(side="left", padx=d.px(4))
+        d.button(buttons, "Удалить", self.remove).pack(side="left")
+        buttons2 = tk.Frame(lists, bg=BG)
+        buttons2.grid(row=2,column=1,sticky="ew",padx=(d.px(10),0))
+        d.button(buttons2, "+ Папка", self.add_root).pack(side="left")
+        d.button(buttons2, "Удалить", self.remove_root).pack(side="left", padx=d.px(4))
+        self.commands.bind("<Double-Button-1>", lambda e: self.edit_selected())
+        d.label(w, "Индекс: ярлыки меню «Пуск» и рабочего стола + выбранные папки (до 12 000 записей).", DIM, 9,
+                wraplength=d.px(610), justify="left").pack(anchor="w", pady=d.px(10))
+        d.label(w, "VPN / Zapret: укажи уже существующий ярлык, BAT/PS1 или имя задачи планировщика. DESK не меняет службы и сетевые настройки.", MUTED, 10,
+                wraplength=d.px(610), justify="left").pack(anchor="w", pady=(0,d.px(10)))
+        bottom = tk.Frame(w, bg=BG)
+        bottom.pack(fill="x")
+        d.button(bottom, "Обновить индекс", d.reindex).pack(side="left")
+        d.button(bottom, "Выход из DESK", d.exit).pack(side="left", padx=d.px(6))
+        d.button(bottom, "Готово", self.close, primary=True).pack(side="right")
+        self.refresh()
+        if item is not None:
+            w.after(10, lambda: self.edit(item))
+
+    def make_list(self, p):
+        return tk.Listbox(p, bg=SURFACE, fg=FG, bd=0, highlightbackground=BORDER, highlightthickness=1,
+                          selectbackground=DEEP, selectforeground=FG, activestyle="none", exportselection=False,
+                          font=self.d.ft(11), width=25, height=8)
+
+    def refresh(self):
+        self.commands.delete(0,"end")
+        for item in self.d.config.items:
+            self.commands.insert("end", ("● " if item.pinned else "   ") + item.name)
+        self.roots.delete(0,"end")
+        for root in self.d.config.roots:
+            self.roots.insert("end",root)
+        self.d.render()
+
+    def close(self):
+        self.w.destroy()
+        self.d.settings_window = None
+        self.d.entry.focus_force()
+
+    def chosen(self):
+        s = self.commands.curselection()
+        return self.d.config.items[s[0]] if s else None
+
+    def edit_selected(self):
+        item = self.chosen()
+        if item:
+            self.edit(item)
+
+    def remove(self):
+        item = self.chosen()
+        if item and messagebox.askyesno("Удалить?", f"Удалить команду «{item.name}»? Файл не будет удалён.", parent=self.w):
+            old = self.d.config.items[:]
+            self.d.config.items = [a for a in old if a.id != item.id]
+            if not self.d.save():
+                self.d.config.items = old
+            self.refresh()
+
+    def add_root(self):
+        value = filedialog.askdirectory(parent=self.w, title="Папка для поиска")
+        if value and value not in self.d.config.roots:
+            old = self.d.config.roots[:]
+            self.d.config.roots.append(value)
+            if self.d.save():
+                self.d.reindex()
+            else:
+                self.d.config.roots = old
+            self.refresh()
+
+    def remove_root(self):
+        s = self.roots.curselection()
+        if s:
+            old = self.d.config.roots[:]
+            self.d.config.roots.pop(s[0])
+            if self.d.save():
+                self.d.reindex()
+            else:
+                self.d.config.roots = old
+            self.refresh()
+
+    def edit(self, item=None):
+        d = self.d
+        ed = tk.Toplevel(self.w)
+        ed.title("Команда DESK.")
+        ed.configure(bg=BG, padx=d.px(18), pady=d.px(14))
+        ed.transient(self.w)
+        ed.resizable(False,False)
+        ed.grab_set()
+        ed.columnconfigure(1,weight=1)
+        name = tk.StringVar(value=item.name if item else "")
+        kind = tk.StringVar(value=item.kind if item and item.kind != "auto" else "open")
+        target = tk.StringVar(value=item.target if item and item.kind != "auto" else "")
+        detail = tk.StringVar(value=item.detail if item else "")
+        aliases = tk.StringVar(value=item.aliases if item else "")
+        args = tk.StringVar(value=json.dumps(list(item.args), ensure_ascii=False) if item else "[]")
+        pinned = tk.BooleanVar(value=item.pinned if item else False)
+
+        def field(row, label, var, width=45):
+            d.label(ed, label, MUTED, 10).grid(row=row,column=0,sticky="w",pady=d.px(6),padx=(0,d.px(14)))
+            e = tk.Entry(ed, textvariable=var, width=width, bg=RAISED, fg=FG,
+                         insertbackground=RED, font=d.ft(11), bd=0, highlightthickness=1,
+                         highlightbackground=BORDER, highlightcolor=RED)
+            e.grid(row=row,column=1,sticky="ew",ipady=d.px(5))
+            return e
+
+        title = field(0,"Название",name)
+        d.label(ed, "Тип", MUTED, 10).grid(row=1,column=0,sticky="w")
+        style = ttk.Style(ed)
+        style.theme_use("clam")
+        style.configure("Desk.TCombobox", fieldbackground=RAISED, background=RAISED, foreground=FG,
+                        selectbackground=DEEP, selectforeground=FG, arrowcolor=FG)
+        combo = ttk.Combobox(ed, textvariable=kind, values=("open","url","command","task","auto"),
+                             state="readonly", style="Desk.TCombobox", font=d.ft(11))
+        combo.grid(row=1,column=1,sticky="ew",pady=d.px(6))
+        field(2,"Путь / URL / задача",target)
+        b = tk.Frame(ed,bg=BG)
+        b.grid(row=3,column=1,sticky="ew",pady=d.px(3))
+        def pick_file():
+            p = filedialog.askopenfilename(parent=ed)
+            if p: target.set(p)
+        def pick_dir():
+            p = filedialog.askdirectory(parent=ed)
+            if p: target.set(p)
+        d.button(b,"Файл…",pick_file).pack(side="left")
+        d.button(b,"Папка…",pick_dir).pack(side="left",padx=d.px(5))
+        field(4,"Подпись",detail)
+        field(5,"Ключевые слова",aliases)
+        field(6,"Аргументы JSON",args)
+        tk.Checkbutton(ed,text="Закрепить (первые 6 на главной)",variable=pinned,bg=BG,fg=FG,
+                       activebackground=BG,activeforeground=FG,selectcolor=RAISED,font=d.ft(10),
+                       highlightthickness=0).grid(row=7,column=1,sticky="w",pady=d.px(8))
+        d.label(ed, "open — файл/папка/ярлык · url — сайт\ncommand — EXE/BAT/PS1 · task — существующая задача\nauto — поиск названия ярлыка; аргументы: [\"-x\", \"значение\"]", DIM, 9,
+                justify="left", wraplength=d.px(470)).grid(row=8,column=0,columnspan=2,sticky="w",pady=d.px(5))
+
+        def save():
+            try:
+                record = Item.from_dict({"id":item.id if item else new_id(), "name":name.get().strip(),
+                         "kind":kind.get(),"target":target.get().strip(),"detail":detail.get().strip(),
+                         "aliases":aliases.get().strip(),"args":json.loads(args.get()),"pinned":pinned.get()})
+            except (ValueError, TypeError) as exc:
+                messagebox.showerror("Проверь поля",str(exc),parent=ed)
+                return
+            old = d.config.items[:]
+            if item:
+                d.config.items = [record if a.id==item.id else a for a in old]
+            else:
+                d.config.items.append(record)
+            if not d.save():
+                d.config.items = old
+                messagebox.showerror("DESK.", "Не удалось сохранить конфигурацию.", parent=ed)
+                return
+            self.refresh()
+            ed.destroy()
+
+        bottom = tk.Frame(ed,bg=BG)
+        bottom.grid(row=9,column=0,columnspan=2,sticky="ew",pady=(d.px(10),0))
+        d.button(bottom,"Отмена",ed.destroy).pack(side="left")
+        d.button(bottom,"Сохранить",save,primary=True).pack(side="right")
+        title.focus_set()
