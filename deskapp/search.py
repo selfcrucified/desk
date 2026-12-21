@@ -10,9 +10,10 @@ SCOPES = {
     "cmd": "cmd", "ком": "cmd", "команда": "cmd",
     "web": "web", "сайт": "web", "ссылка": "web",
     "sys": "sys", "сист": "sys", "система": "sys",
+    "win": "win", "window": "win", "windows": "win", "окно": "win", "окна": "win",
     "run": "run", "scene": "run", "сцен": "run", "сценарий": "run", "режим": "run",
 }
-SCOPE_LABELS = {"app": "Программы", "file": "Файлы и папки", "cmd": "Команды", "web": "Сайты", "sys": "Система", "run": "Сценарии"}
+SCOPE_LABELS = {"app": "Программы", "file": "Файлы и папки", "cmd": "Команды", "web": "Сайты", "sys": "Система", "run": "Сценарии", "win": "Открытые окна"}
 EN = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`"
 RU = "йцукенгшщзхъфывапролджэячсмитьбюё"
 EN_TO_RU = str.maketrans(EN, RU)
@@ -32,7 +33,9 @@ def parse_query(query):
     return scope, tail.strip() if scope else query.strip()
 
 
-def scoped_catalog(configured, apps, files, scope=None):
+def scoped_catalog(configured, apps, files, scope=None, windows=()):
+    if scope == "win":
+        return list(windows)
     if scope == "app":
         return [i for i in configured if i.kind == "auto" or
                 (i.kind == "open" and i.target.casefold().endswith(APP_SUFFIXES))] + [

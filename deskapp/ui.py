@@ -22,6 +22,8 @@ from .scenario_ui import ScenarioSettings, confirm_plan
 from .scenarios import build_plan, run_plan, plan_preview, resolve_plan_parameters
 from .command_ui import prompt_command
 from .quicktools import query_tool
+from .windowing import ACTIONS as WINDOW_ACTIONS, list_windows, perform, build_layout, monitor_workarea, apply_layout, inspect_window, place_window, LayoutResult
+from .window_ui import WindowLayoutDialog, window_label
 
 from .theme import BG, SURFACE, RAISED, HOVER, BORDER, FG, MUTED, DIM, RED, DEEP, SUCCESS
 
@@ -36,6 +38,10 @@ class Desk:
         self.generation = 0
         self.apps, self.files, self.results = [], [], []
         self.pending_index = False
+        self.window_scope = False
+        self.window_refs = {}
+        self.window_busy = False
+        self.window_dialog = None
         self.tool_result = None
         self.metrics = Metrics()
         self.snapshot = Snapshot()
@@ -110,6 +116,7 @@ class Desk:
             w.bind("<B1-Motion>", self._drag_move)
         self.button(top, "×", self.hide, bg=BG, size=18).pack(side="right")
         self.button(top, "Настройки", self.open_settings, bg=BG).pack(side="right", padx=(0, self.px(6)))
+        self.button(top, "Окна", lambda: self.query.set("win:"), bg=BG).pack(side="right", padx=(0, self.px(6)))
         self.button(top, "Система", lambda: self.query.set("sys:"), bg=BG).pack(side="right", padx=(0, self.px(6)))
         self.hotkey_label = self.label(top, "горячая клавиша…", DIM, 9)
         self.hotkey_label.pack(side="right", padx=self.px(8))
@@ -143,7 +150,7 @@ class Desk:
         line = tk.Frame(self.quick, bg=BG)
         line.pack(fill="x", pady=(0, self.px(8)))
         self.label(line, "Быстрый доступ", MUTED, 10).pack(side="left")
-        self.label(line, "app: · file: · cmd: · web: · sys: · run: · = · conv:", DIM, 9).pack(side="right")
+        self.label(line, "app: · file: · cmd: · web: · sys: · run: · win: · = · conv:", DIM, 9).pack(side="right")
         self.cards = tk.Frame(self.quick, bg=BG)
         self.cards.pack(fill="x")
         for c in range(3):
@@ -172,6 +179,9 @@ class Desk:
         self.result_box.bind("<Button-3>", self.result_menu)
         self.result_detail = self.label(self.list_panel, "", DIM, 9, anchor="w", justify="left")
         self.result_detail.pack(fill="x", pady=(self.px(6), 0))
+        self.window_footer = tk.Frame(self.list_panel,bg=BG)
+        self.button(self.window_footer,"Обновить окна",self.refresh_window_list,size=9).pack(side="left")
+        self.button(self.window_footer,"Раскладка…",self.open_window_layout,size=9).pack(side="right")
 
         self.tool_panel = tk.Frame(self.pages, bg=BG)
         self.tool_heading = self.label(self.tool_panel, "", MUTED, 10)
@@ -246,6 +256,20 @@ class Desk:
             return
         query = self.query.get().strip()
         self.tool_result = query_tool(query)
+        scope, terms = parse_query(query)
+        windows = []
+        if scope == "win":
+            if not self.window_scope:
+                self.window_refs = {w.id:w for w in list_windows()}
+                self.window_scope = True
+            windows = [Item(w.id,window_label(w),"window","",
+                            "Свёрнуто" if w.minimized else ("Развёрнуто" if w.maximized else "Открыто"))
+                       for w in self.window_refs.values()]
+            self.window_footer.pack(fill="x",pady=(self.px(6),0))
+        else:
+            self.window_scope = False
+            self.window_refs = {}
+            self.window_footer.pack_forget()
         if self.tool_result is not None:
             self.quick.pack_forget()
             self.list_panel.pack_forget()
@@ -269,8 +293,7 @@ class Desk:
         if query:
             self.quick.pack_forget()
             self.list_panel.pack(fill="both", expand=True)
-            scope, terms = parse_query(query)
-            pool = scoped_catalog(scene_items(self.config.scenes) + self.configured_catalog(), self.apps, self.files, scope)
+            pool = scoped_catalog(scene_items(self.config.scenes) + self.configured_catalog(), self.apps, self.files, scope, windows)
             found = search_with_info(pool, terms, self.config.recent)
             self.results = found.items
             self.result_box.delete(0, "end")
@@ -349,6 +372,8 @@ class Desk:
                 text = "Параметры Windows · Ctrl+P — закрепить / открепить"
             elif item.kind == "scene":
                 text = "Запуск с подтверждением · Ctrl+P — закрепить / открепить"
+            elif item.kind == "window":
+                text = "Enter — переключить · ПКМ — расположение и состояние"
             elif item.prompt_args:
                 text = "При запуске будут запрошены параметры · " + item.target
             self.result_detail.configure(text=text[:98])
@@ -402,13 +427,23 @@ class Desk:
             return
         i = self.result_box.nearest(event.y)
         bounds = self.result_box.bbox(i)
-        if not bounds or not (bounds[1] <= event.y < bounds[1] + bounds[3]) or self.results[i].kind not in ("system", "scene"):
+        if not bounds or not (bounds[1] <= event.y < bounds[1] + bounds[3]) or self.results[i].kind not in ("system", "scene", "window"):
             return
         self.result_box.selection_clear(0, "end")
         self.result_box.selection_set(i)
         self.show_detail()
         menu = tk.Menu(self.root, tearoff=False, bg=SURFACE, fg=FG, activebackground=DEEP, activeforeground=FG)
-        menu.add_command(label="Открепить" if self.results[i].pinned else "Закрепить в быстрый доступ", command=self.pin_selected)
+        item=self.results[i]
+        if item.kind == "window":
+            ref=self.window_refs.get(item.id)
+            if ref is None:
+                return
+            for action,label in WINDOW_ACTIONS.items():
+                enabled=ref.resizable or action not in ("left","right","center")
+                menu.add_command(label=label,command=lambda a=action,w=ref:self.window_action(w,a),
+                                 state="normal" if enabled else "disabled")
+        else:
+            menu.add_command(label="Открепить" if item.pinned else "Закрепить в быстрый доступ", command=self.pin_selected)
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -436,12 +471,67 @@ class Desk:
             self.activate(self.results[selected[0]])
         return "break"
 
+    def refresh_window_list(self):
+        if parse_query(self.query.get())[0]=="win":
+            self.window_scope=False
+            self.render()
+
+    def open_window_layout(self):
+        if self.window_busy or self.scene_running:
+            self.status("Сначала дождись завершения текущего действия.",True)
+            return
+        if self.window_dialog and self.window_dialog.winfo_exists():
+            self.window_dialog.lift()
+            return
+        dialog=WindowLayoutDialog(self)
+        self.window_dialog=dialog.window
+
+    def begin_window_action(self, worker, label, hide=False):
+        if self.window_busy or self.scene_running:
+            self.status("Сначала дождись завершения текущего действия.",True)
+            return
+        self.window_busy=True
+        self.status(label+"…")
+        def run():
+            try:
+                result=worker()
+            except Exception as exc:
+                result=LayoutResult(0,1,str(exc))
+            self.events.put(("window-action",result,label,hide))
+        threading.Thread(target=run,daemon=True,name="desk-windows").start()
+
+    def window_action(self,window,action):
+        def work():
+            perform(window,action)
+            return LayoutResult(1,1)
+        self.begin_window_action(work,WINDOW_ACTIONS[action],hide=action=="focus")
+
+    def apply_window_layout(self,windows):
+        selected=tuple(windows)
+        def work():
+            try:
+                plan=build_layout(selected,monitor_workarea(selected[0]))
+            except Exception as exc:
+                return LayoutResult(0,len(selected),str(exc))
+            return apply_layout(plan,inspect_window,place_window)
+        self.begin_window_action(work,"Раскладка",hide=True)
+
     def activate(self, item):
+        if self.window_busy:
+            self.status("Дождись завершения действия с окнами.",True)
+            return
         if self.scene_running:
             self.status("Сценарий уже выполняется. Дождись завершения или отмени.", True)
             return
         if item.kind == "scene":
             self.start_scene(item.id)
+            return
+        if item.kind == "window":
+            ref=self.window_refs.get(item.id)
+            if ref is not None:
+                self.window_action(ref,"focus")
+            else:
+                self.status("Окно уже недоступно. Обнови список.",True)
             return
         target = item
         if item.kind == "auto":
@@ -529,6 +619,9 @@ class Desk:
         self.status(self.scene_status if self.scene_running else "Введи название, файловый путь или ключевое слово.")
 
     def hide(self):
+        if self.window_dialog and self.window_dialog.winfo_exists():
+            self.window_dialog.lift()
+            return
         if self.settings_window and self.settings_window.winfo_exists():
             self.settings_window.lift()
             return
@@ -664,6 +757,19 @@ class Desk:
                         self.sampled_drive = event[1]
                         self.snapshot.disk = event[2]
                         self.widget_bar.refresh()
+                elif kind == "window-action":
+                    self.window_busy=False
+                    result,label,hide=event[1:]
+                    self.refresh_window_list()
+                    if result.success:
+                        self.status(f"{label}: запрос отправлен ({result.requested}/{result.total})")
+                        if hide:
+                            self.hide()
+                    else:
+                        self.status(f"{label}: {result.requested}/{result.total} · {result.error}",True)
+                        messagebox.showwarning("DESK. · Окна",
+                            f"Действий запрошено: {result.requested}/{result.total}\n{result.error}",
+                            parent=self.root)
                 elif kind == "scene-progress":
                     if not self.scene_cancel.is_set():
                         self.scene_status = f"Сценарий: {event[1]}/{event[2]} · {event[3]}"

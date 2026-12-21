@@ -173,6 +173,40 @@ class WindowsUiTests(unittest.TestCase):
         self.assertNotEqual(d.config.scenes[0].id,original.id)
         manager.window.destroy()
 
+    def test_window_search_and_explicit_activation(self):
+        from deskapp.windowing import WindowInfo
+        d=self.desk
+        records=[WindowInfo(1,42,10,"Editor","Class"),WindowInfo(2,42,11,"Browser","Class")]
+        before=d.config.recent[:]
+        with patch("deskapp.ui.list_windows",return_value=records):
+            d.query.set("win:editor")
+            self.assertEqual([i.id for i in d.results],[records[0].id])
+            self.assertEqual(d.window_footer.winfo_manager(),"pack")
+            with patch.object(d,"window_action") as action:
+                d.activate_selected()
+                action.assert_called_once_with(records[0],"focus")
+            d.query.set("file:")
+            self.assertEqual(d.window_refs,{})
+            self.assertEqual(d.window_footer.winfo_manager(),"")
+        self.assertEqual(d.config.recent,before)
+
+    def test_layout_dialog_requires_two_to_four_windows(self):
+        from deskapp.windowing import WindowInfo
+        from deskapp.window_ui import WindowLayoutDialog
+        d=self.desk
+        records=[WindowInfo(n,42,1,f"Window {n}","Class") for n in range(1,5)]
+        with patch("deskapp.window_ui.list_windows",return_value=records):
+            dialog=WindowLayoutDialog(d)
+        dialog.window.withdraw()
+        self.assertEqual(dialog.apply_button.cget("state"),"disabled")
+        dialog.listbox.selection_set(0,2)
+        dialog.refresh()
+        self.assertEqual(dialog.apply_button.cget("state"),"normal")
+        self.assertIn("Справа снизу: Window 3",dialog.preview.cget("text"))
+        with patch.object(d,"apply_window_layout") as apply:
+            dialog.apply()
+            apply.assert_called_once_with(records[:3])
+
     def test_network_widgets_wrap_and_reset(self):
         from deskapp.widgets import DEFAULT_WIDGETS
         d = self.desk
