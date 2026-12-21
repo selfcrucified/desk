@@ -12,11 +12,13 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import VERSION
-from .core import Config, Item, SETTINGS, auto_target, defaults, dispatch, new_id, system_items, walk_index, windows_app_roots
+from .core import Config, Item, SETTINGS, auto_target, defaults, dispatch, new_id, system_items, scene_items, walk_index, windows_app_roots
 from .win import Metrics, Tray, IS_WINDOWS, vpn_adapter_status
 from .search import parse_query, scoped_catalog, search_with_info, SCOPE_LABELS
 from .widgets import Snapshot, disk_usage
 from .widget_ui import WidgetBar, WidgetSettings
+from .scenario_ui import ScenarioSettings, confirm_plan
+from .scenarios import build_plan, run_plan, plan_preview
 
 from .theme import BG, SURFACE, RAISED, HOVER, BORDER, FG, MUTED, DIM, RED, DEEP, SUCCESS
 
@@ -40,6 +42,9 @@ class Desk:
         self.vpn_busy = False
         self.settings_window = None
         self.closing = False
+        self.scene_running = False
+        self.scene_cancel = threading.Event()
+        self.scene_status = ""
         self.loading_error = None
         try:
             self.config = Config.load()
@@ -133,7 +138,7 @@ class Desk:
         line = tk.Frame(self.quick, bg=BG)
         line.pack(fill="x", pady=(0, self.px(8)))
         self.label(line, "Быстрый доступ", MUTED, 10).pack(side="left")
-        self.label(line, "app: · file: · cmd: · web: · sys:", DIM, 9).pack(side="right")
+        self.label(line, "app: · file: · cmd: · web: · sys: · run:", DIM, 9).pack(side="right")
         self.cards = tk.Frame(self.quick, bg=BG)
         self.cards.pack(fill="x")
         for c in range(3):
@@ -168,8 +173,11 @@ class Desk:
         self.widget_bar = WidgetBar(self, outer)
         self.widget_bar.frame.grid(row=4, column=0, sticky="ew")
         self.rebuild_widgets(resize=False)
-        self.notice = self.label(outer, "", DIM, 9, anchor="w", justify="left")
-        self.notice.grid(row=5, column=0, sticky="ew", pady=(self.px(7), 0))
+        notice_row = tk.Frame(outer, bg=BG)
+        notice_row.grid(row=5, column=0, sticky="ew", pady=(self.px(7), 0))
+        self.notice = self.label(notice_row, "", DIM, 9, anchor="w", justify="left")
+        self.notice.pack(side="left", fill="x", expand=True)
+        self.cancel_scene_button = self.button(notice_row, "Отмена", self.cancel_scene, bg=BG, size=9)
         outer.grid_columnconfigure(0, minsize=self.px(620))
         self.render()
         r.update_idletasks()
@@ -212,7 +220,7 @@ class Desk:
         return self.config.items + [i for i in system_items() if i.id not in ids]
 
     def catalog(self):
-        return self.configured_catalog() + self.apps + self.files
+        return scene_items(self.config.scenes) + self.configured_catalog() + self.apps + self.files
 
     def render(self):
         if not hasattr(self, "quick"):
@@ -222,7 +230,7 @@ class Desk:
             self.quick.pack_forget()
             self.list_panel.pack(fill="both", expand=True)
             scope, terms = parse_query(query)
-            pool = scoped_catalog(self.configured_catalog(), self.apps, self.files, scope)
+            pool = scoped_catalog(scene_items(self.config.scenes) + self.configured_catalog(), self.apps, self.files, scope)
             found = search_with_info(pool, terms, self.config.recent)
             self.results = found.items
             self.result_box.delete(0, "end")
@@ -231,6 +239,8 @@ class Desk:
             caption = (f"Результаты: {len(self.results)}" if self.results else "Ничего не найдено")
             if scope:
                 caption = SCOPE_LABELS[scope] + " · " + caption
+            if scope == "run" and not self.config.scenes:
+                caption = "Нет сценариев · Настройки → Сценарии"
             if found.mode == "layout":
                 caption += " · другая раскладка"
             elif found.mode == "fuzzy":
@@ -245,7 +255,7 @@ class Desk:
             self.quick.pack(fill="both", expand=True)
             for child in self.cards.winfo_children():
                 child.destroy()
-            for i, item in enumerate([x for x in self.config.items if x.pinned][:6]):
+            for i, item in enumerate([x for x in scene_items(self.config.scenes) + self.config.items if x.pinned][:6]):
                 card = tk.Frame(self.cards, bg=SURFACE, highlightthickness=1,
                                 highlightbackground=BORDER, cursor="hand2")
                 card.grid(row=i//3, column=i%3, sticky="nsew", padx=self.px(4), pady=self.px(4))
@@ -284,30 +294,43 @@ class Desk:
             text = item.target if item.kind != "auto" else "Автопоиск по ярлыкам · можно указать путь вручную"
             if item.kind == "system":
                 text = "Параметры Windows · Ctrl+P — закрепить / открепить"
+            elif item.kind == "scene":
+                text = "Запуск с подтверждением · Ctrl+P — закрепить / открепить"
             self.result_detail.configure(text=text[:98])
         else:
             self.result_detail.configure(text="")
 
     def pin_selected(self):
         selected = self.result_box.curselection()
-        if not selected or selected[0] >= len(self.results):
+        if not self.query.get().strip() or not selected or selected[0] >= len(self.results):
             return "break"
         item = self.results[selected[0]]
-        if item.kind != "system":
-            return "break"
-        previous = self.config.items[:]
-        saved = next((i for i in previous if i.id == item.id), None)
-        pinned = not (saved and saved.pinned)
-        record = replace(saved or item, pinned=pinned)
-        if pinned:
-            # Place the action first so it is immediately visible among six quick cards.
-            self.config.items = [record] + [i for i in previous if i.id != item.id]
-        elif saved:
-            self.config.items = [record if i.id == item.id else i for i in previous]
-        if not self.save():
-            self.config.items = previous
+        if item.kind == "scene":
+            previous = self.config.scenes[:]
+            current = next((scene for scene in previous if scene.id == item.id), None)
+            if current is None:
+                return "break"
+            record = replace(current, pinned=not current.pinned)
+            self.config.scenes = ([record] + [s for s in previous if s.id != item.id]) if record.pinned else [record if s.id == item.id else s for s in previous]
+            if not self.save():
+                self.config.scenes = previous
+            else:
+                self.status(("Закреплено: " if record.pinned else "Откреплено: ") + record.name)
+        elif item.kind == "system":
+            previous = self.config.items[:]
+            saved = next((i for i in previous if i.id == item.id), None)
+            pinned = not (saved and saved.pinned)
+            record = replace(saved or item, pinned=pinned)
+            if pinned:
+                self.config.items = [record] + [i for i in previous if i.id != item.id]
+            elif saved:
+                self.config.items = [record if i.id == item.id else i for i in previous]
+            if not self.save():
+                self.config.items = previous
+            else:
+                self.status(("Закреплено: " if pinned else "Откреплено: ") + record.name)
         else:
-            self.status(("Закреплено: " if pinned else "Откреплено: ") + record.name)
+            return "break"
         self.render()
         for i, result in enumerate(self.results):
             if result.id == item.id:
@@ -324,7 +347,7 @@ class Desk:
             return
         i = self.result_box.nearest(event.y)
         bounds = self.result_box.bbox(i)
-        if not bounds or not (bounds[1] <= event.y < bounds[1] + bounds[3]) or self.results[i].kind != "system":
+        if not bounds or not (bounds[1] <= event.y < bounds[1] + bounds[3]) or self.results[i].kind not in ("system", "scene"):
             return
         self.result_box.selection_clear(0, "end")
         self.result_box.selection_set(i)
@@ -357,6 +380,12 @@ class Desk:
         return "break"
 
     def activate(self, item):
+        if self.scene_running:
+            self.status("Сценарий уже выполняется. Дождись завершения или отмени.", True)
+            return
+        if item.kind == "scene":
+            self.start_scene(item.id)
+            return
         target = item
         if item.kind == "auto":
             target = auto_target(item, self.apps)
@@ -382,6 +411,43 @@ class Desk:
         threading.Thread(target=run, daemon=True).start()
         self.status("Открываю: " + item.name)
 
+    def start_scene(self, scene_id):
+        if not IS_WINDOWS:
+            self.status("Сценарии доступны только на Windows.", True)
+            return
+        scene = next((s for s in self.config.scenes if s.id == scene_id), None)
+        if scene is None or self.scene_running:
+            return
+        try:
+            plan = build_plan(scene, self.configured_catalog(), self.apps, auto_target)
+        except ValueError as exc:
+            messagebox.showerror("Сценарий не запущен", str(exc), parent=self.root)
+            return
+        if not confirm_plan(self, scene.name, plan_preview(plan, scene.delay_ms)):
+            return
+        self.scene_running = True
+        self.scene_cancel = threading.Event()
+        self.scene_status = "Запускаю: " + scene.name
+        self.status(self.scene_status)
+        self.cancel_scene_button.pack(side="right", before=self.notice, padx=(self.px(4),0))
+        self.resize_to_content()
+        cancel = self.scene_cancel
+        def worker():
+            result = run_plan(plan, dispatch, scene.delay_ms, cancel,
+                              lambda done,total,name: self.events.put(("scene-progress",done,total,name)))
+            self.events.put(("scene-done", scene.id, result))
+        threading.Thread(target=worker, daemon=True, name="desk-scene").start()
+
+    def cancel_scene(self):
+        if self.scene_running:
+            self.scene_cancel.set()
+            self.scene_status = "Отмена после текущего действия…"
+            self.status(self.scene_status)
+
+    def resize_to_content(self):
+        self.root.update_idletasks()
+        self.root.geometry(f"{max(self.root.winfo_width(), self.root.winfo_reqwidth())}x{self.root.winfo_reqheight()}")
+
     def show(self):
         if self.closing:
             return
@@ -392,7 +458,7 @@ class Desk:
             self.settings_window.lift()
         self.snapshot.clock = datetime.now()
         self.widget_bar.refresh()
-        self.status("Введи название, файловый путь или ключевое слово.")
+        self.status(self.scene_status if self.scene_running else "Введи название, файловый путь или ключевое слово.")
 
     def hide(self):
         if self.settings_window and self.settings_window.winfo_exists():
@@ -436,8 +502,7 @@ class Desk:
             self.widget_divider.grid_remove()
             self.widget_bar.frame.grid_remove()
         if resize:
-            self.root.update_idletasks()
-            self.root.geometry(f"{max(self.root.winfo_width(), self.root.winfo_reqwidth())}x{self.root.winfo_reqheight()}")
+            self.resize_to_content()
 
     def update_status(self):
         if self.closing:
@@ -513,6 +578,26 @@ class Desk:
                         self.sampled_drive = event[1]
                         self.snapshot.disk = event[2]
                         self.widget_bar.refresh()
+                elif kind == "scene-progress":
+                    if not self.scene_cancel.is_set():
+                        self.scene_status = f"Сценарий: {event[1]}/{event[2]} · {event[3]}"
+                        self.status(self.scene_status)
+                elif kind == "scene-done":
+                    self.scene_running = False
+                    self.cancel_scene_button.pack_forget()
+                    self.resize_to_content()
+                    result = event[2]
+                    if result.success:
+                        self.config.remember(event[1])
+                        self.save()
+                        self.render()
+                        self.status(f"Сценарий завершён: {result.completed}/{result.total}")
+                        self.hide()
+                    elif result.cancelled:
+                        self.status(f"Отменено: запущено {result.completed}/{result.total}")
+                    else:
+                        self.status(f"Ошибка сценария: {result.completed}/{result.total}", True)
+                        messagebox.showerror("Сценарий остановлен", f"Запущено: {result.completed}/{result.total}\n{result.failed_name}: {result.error}", parent=self.root)
                 elif kind == "launched":
                     self.config.remember(event[1])
                     self.save()
@@ -533,6 +618,7 @@ class Desk:
 
     def exit(self):
         self.closing = True
+        self.scene_cancel.set()
         self.stop_index.set()
         self.tray.stop()
         self.root.destroy()
@@ -582,6 +668,7 @@ class Settings:
         bottom.pack(fill="x")
         d.button(bottom, "Обновить индекс", d.reindex).pack(side="left")
         d.button(bottom, "Виджеты…", lambda: WidgetSettings(d, w)).pack(side="left", padx=d.px(6))
+        d.button(bottom, "Сценарии…", lambda: ScenarioSettings(d, w)).pack(side="left", padx=(0,d.px(6)))
         d.button(bottom, "Выход из DESK", d.exit).pack(side="left", padx=d.px(6))
         d.button(bottom, "Готово", self.close, primary=True).pack(side="right")
         self.refresh()

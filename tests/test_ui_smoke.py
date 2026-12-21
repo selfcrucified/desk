@@ -63,6 +63,23 @@ class WindowsUiTests(unittest.TestCase):
         d.pin_selected()
         self.assertFalse(next(x for x in d.config.items if x.id == "system-sound").pinned)
 
+    def test_scene_search_and_pin_without_launch(self):
+        from deskapp.scenarios import Scene
+        d = self.desk
+        d.config.scenes = [Scene("scene-work", "Work", ("hmpg", "files"))]
+        d.query.set("run:work")
+        self.assertEqual(d.results[0].id, "scene-work")
+        d.pin_selected()
+        self.assertTrue(d.config.scenes[0].pinned)
+        d.query.set("")
+        self.assertEqual(len(d.cards.winfo_children()), 6)
+        d.query.set("run:work")
+        with patch("deskapp.ui.confirm_plan", return_value=False) as confirm, patch("deskapp.ui.dispatch") as dispatch:
+            d.activate_selected()
+            confirm.assert_called_once()
+            dispatch.assert_not_called()
+        self.assertFalse(d.scene_running)
+
     def test_widget_settings_order_and_hide(self):
         from deskapp.widget_ui import WidgetSettings
         d = self.desk

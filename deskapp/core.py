@@ -15,6 +15,7 @@ from typing import Iterable
 from .search import norm, rank, search
 from .system_actions import ACTIONS, open_action
 from .widgets import DEFAULT_WIDGETS, validate_widgets, normalize_drive
+from .scenarios import Scene, validate_scenes
 
 HOME = Path.home()
 SETTINGS = Path(os.environ.get("LOCALAPPDATA", str(HOME / ".config"))) / "DESK" / "config.json"
@@ -59,6 +60,9 @@ class Item:
 def system_items():
     return [Item("system-"+a.key, a.name, "system", a.key, "Параметры Windows", a.aliases) for a in ACTIONS.values()]
 
+def scene_items(scenes):
+    return [Item(s.id, s.name, "scene", s.id, f"Сценарий · {len(s.steps)} действ.", s.aliases, pinned=s.pinned) for s in scenes]
+
 def defaults():
     return [
         Item("flow", "FLOW", "auto", "FLOW", "Система", "флоу", pinned=True),
@@ -78,6 +82,7 @@ class Config:
     recent: list[str] = field(default_factory=list)
     widgets: list[str] = field(default_factory=lambda: list(DEFAULT_WIDGETS))
     disk_drive: str = field(default_factory=lambda: normalize_drive(os.getenv("SystemDrive", "C:")))
+    scenes: list[Scene] = field(default_factory=list)
 
     @classmethod
     def load(cls, path=SETTINGS):
@@ -97,13 +102,15 @@ class Config:
             raise ValueError("Некорректная история.")
         widgets = validate_widgets(data.get("widgets", list(DEFAULT_WIDGETS)))
         disk_drive = normalize_drive(data.get("disk_drive", os.getenv("SystemDrive", "C:")))
-        return cls(items, roots, recent[:20], widgets, disk_drive)
+        scenes = validate_scenes(data.get("scenes", []), {x.id for x in items})
+        return cls(items, roots, recent[:20], widgets, disk_drive, scenes)
 
     def save(self, path=SETTINGS):
         path.parent.mkdir(parents=True, exist_ok=True)
         data = {"schema": 1, "items": [asdict(x) for x in self.items],
                 "roots": self.roots, "recent": self.recent[:20],
-                "widgets": validate_widgets(self.widgets), "disk_drive": normalize_drive(self.disk_drive)}
+                "widgets": validate_widgets(self.widgets), "disk_drive": normalize_drive(self.disk_drive),
+                "scenes": [asdict(s) for s in validate_scenes([asdict(s) for s in self.scenes], {i.id for i in self.items})]}
         # Atomic replacement; interrupted saves leave the old config intact.
         fd, name = tempfile.mkstemp(prefix=".desk-", suffix=".tmp", dir=path.parent)
         try:
