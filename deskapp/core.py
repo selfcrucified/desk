@@ -1,6 +1,7 @@
 """Settings, catalog and safe dispatch, independent of Tk and Win32."""
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import subprocess
@@ -24,6 +25,9 @@ SETTINGS = Path(os.environ.get("LOCALAPPDATA", str(HOME / ".config"))) / "DESK" 
 KINDS = {"open", "url", "command", "task", "auto", "internal", "system"}
 MAX_FILES = 12000
 MAX_DIRS = 3000
+MAX_SCAN_ENTRIES = 60000
+SKIP_DIRS = {"node_modules", "__pycache__", "appdata", "$recycle.bin", "system volume information"}
+COMMAND_EXTENSIONS = {".exe", ".bat", ".cmd", ".ps1"}
 
 @dataclass(frozen=True)
 class Item:
@@ -196,45 +200,126 @@ def is_reparse(path):
     except OSError:
         return True
 
+def local_index_root(root):
+    """Reject UNC/device/mapped-network paths before probing the filesystem."""
+    if os.name == "nt":
+        if not root.is_absolute() or len(root.drive) != 2 or root.drive[1] != ":":
+            return False
+        if ctypes.windll.kernel32.GetDriveTypeW(root.anchor) not in (2, 3, 5, 6):
+            return False
+    # A selected root can itself be below a junction/symlink.
+    return not any(is_reparse(path) for path in (*reversed(root.parents), root)) and root.is_dir()
+
+
 def walk_index(roots: Iterable[str | Path], apps=False, stop=None):
-    """Bounded, local-only indexing; no content reading or directory symlink traversal."""
-    out, seen, visited = [], set(), 0
+    """Bounded local enumeration even in a directory with millions of entries."""
+    out, seen, visited, scanned = [], set(), set(), 0
     for raw in roots:
+        if (stop and stop.is_set()) or len(visited) >= MAX_DIRS or scanned >= MAX_SCAN_ENTRIES:
+            break
         root = Path(os.path.expandvars(str(raw))).expanduser()
-        if not root.is_dir() or is_reparse(root):
+        if not local_index_root(root):
             continue
-        if os.name == "nt" and str(root).startswith("\\\\"):
-            continue
-        for parent, dirs, names in os.walk(root, followlinks=False):
-            visited += 1
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and
-                             d.casefold() not in {"node_modules", "__pycache__", "appdata", "$recycle.bin", "system volume information"}
-                             and not is_reparse(os.path.join(parent, d)))
-            if (stop and stop.is_set()) or visited > MAX_DIRS or len(out) >= MAX_FILES:
+        pending = [root]
+        while pending:
+            if (stop and stop.is_set()) or len(visited) >= MAX_DIRS or len(out) >= MAX_FILES or scanned >= MAX_SCAN_ENTRIES:
                 return out
-            entries = names if apps else dirs + names
-            for name in sorted(entries):
+            parent = pending.pop()
+            ident = path_id(str(parent))
+            if ident in visited or is_reparse(parent):
+                continue
+            visited.add(ident)
+            entries = []
+            children = []
+            try:
+                with os.scandir(parent) as listing:
+                    for entry in listing:
+                        if stop and stop.is_set():
+                            return out
+                        if scanned >= MAX_SCAN_ENTRIES:
+                            break
+                        scanned += 1
+                        if entry.name.startswith("."):
+                            continue
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                            attrs = getattr(info, "st_file_attributes", 0)
+                            if stat.S_ISLNK(info.st_mode) or attrs & 0x402:  # reparse or hidden
+                                continue
+                            directory = stat.S_ISDIR(info.st_mode)
+                        except OSError:
+                            continue
+                        if directory and entry.name.casefold() in SKIP_DIRS:
+                            continue
+                        path = Path(entry.path)
+                        if directory:
+                            children.append(path)
+                        if not apps or (not directory and path.suffix.casefold() in (".lnk", ".url")):
+                            if path_id(str(path)) not in seen:
+                                entries.append((entry.name, path, directory))
+                        # No need to buffer more candidates than the output limit.
+                        if len(entries) >= MAX_FILES - len(out):
+                            break
+            except OSError:
+                pass
+            for name, path, directory in sorted(entries, key=lambda x: x[0]):
                 if (stop and stop.is_set()) or len(out) >= MAX_FILES:
                     return out
-                if name.startswith("."):
-                    continue
-                path = Path(parent) / name
-                if is_reparse(path):
-                    continue
-                if apps and path.suffix.casefold() not in (".lnk", ".url"):
-                    continue
-                id = path_id(str(path))
-                if id in seen:
-                    continue
-                seen.add(id)
-                out.append(Item(id, path.stem if apps else path.name, "open", str(path),
-                                "Приложение" if apps else ("Папка" if name in dirs else "Файл")))
+                ident = path_id(str(path))
+                if ident not in seen:
+                    seen.add(ident)
+                    out.append(Item(ident, path.stem if apps else path.name, "open", str(path),
+                                    "Приложение" if apps else ("Папка" if directory else "Файл")))
+            pending.extend(sorted(children, reverse=True))
     return out
+
 
 def auto_target(item, apps):
     target = norm(item.target)
     candidates = [x for x in apps if norm(x.name) == target or norm(x.name).startswith(target + " ")]
     return sorted(candidates, key=lambda x: (norm(x.name) != target, len(x.name)))[0] if candidates else None
+
+def command_extension(target, args=()):
+    suffix = Path(target).suffix.casefold()
+    if suffix not in COMMAND_EXTENSIONS:
+        raise ValueError("Команда должна быть EXE, BAT, CMD или PS1.")
+    if suffix in (".bat", ".cmd") and args:
+        raise ValueError("Для BAT/CMD с аргументами используйте отдельный ярлык или скрипт-обёртку.")
+    return suffix
+
+
+def resolve_executable(target):
+    """Use an explicit full EXE path; never let CreateProcess search the current directory."""
+    if os.name != "nt":
+        return target  # dispatch is Windows-only in the UI
+    candidate = Path(target)
+    if candidate.is_absolute():
+        if candidate.is_file():
+            return str(candidate)
+        raise FileNotFoundError(target)
+    if candidate.name != target or candidate.drive:
+        raise ValueError("Укажи абсолютный путь к EXE или только имя файла.")
+    # System32 first, followed by absolute PATH directories, not the current directory.
+    windows = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    dirs = [windows / "System32", windows]
+    dirs.extend(Path(p.strip('"')) for p in os.environ.get("PATH", "").split(os.pathsep) if p)
+    cwd = Path.cwd()
+    for folder in dirs:
+        if folder.is_absolute() and os.path.normcase(os.path.abspath(folder)) != os.path.normcase(str(cwd)):
+            path = folder / candidate
+            if path.is_file():
+                return str(path)
+    raise FileNotFoundError(target)
+
+
+def system_executable(relative):
+    """Fixed Windows system tools must not be resolved via user PATH."""
+    if os.name != "nt":
+        return Path(relative).name
+    path = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / relative
+    return resolve_executable(str(path))
+
+
 
 def dispatch(item):
     """Only execute an explicit configured command or selected indexed path. No shell search."""
@@ -259,24 +344,24 @@ def dispatch(item):
         os.startfile(target)
     elif item.kind == "task":
         # Reuse an existing task, without modifying or creating any services/tasks.
-        result = subprocess.run(["schtasks.exe", "/Run", "/TN", target],
+        result = subprocess.run([system_executable("schtasks.exe"), "/Run", "/TN", target],
                                 capture_output=True, timeout=10,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if result.returncode:
             raise RuntimeError("Планировщик не смог запустить задачу. Проверьте её имя и разрешения.")
     elif item.kind == "command":
-        if target.lower().endswith((".bat", ".cmd")):
-            if item.args:
-                raise ValueError("Для BAT/CMD с аргументами используйте отдельный ярлык или скрипт-обёртку.")
+        suffix = command_extension(target, item.args)
+        if suffix in (".bat", ".cmd"):
             if not os.path.isfile(target):
                 raise FileNotFoundError(target)
-            os.startfile(target)
-        elif target.lower().endswith(".ps1"):
+            os.startfile(os.path.abspath(target))
+        elif suffix == ".ps1":
             if not os.path.isfile(target):
                 raise FileNotFoundError(target)
-            subprocess.Popen(["powershell.exe", "-NoProfile", "-File", target, *item.args])
+            subprocess.Popen([system_executable("WindowsPowerShell/v1.0/powershell.exe"), "-NoProfile", "-File", os.path.abspath(target), *item.args], shell=False)
         else:
-            subprocess.Popen([target, *item.args], shell=False,
-                             cwd=os.path.dirname(target) if os.path.isabs(target) else None)
+            executable = resolve_executable(target)
+            subprocess.Popen([executable, *item.args], shell=False,
+                             cwd=os.path.dirname(executable) if os.path.isabs(executable) else None)
     else:
         raise ValueError("Недопустимый тип команды.")

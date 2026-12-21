@@ -4,7 +4,7 @@ import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from deskapp.core import Config, Item, search, auto_target, walk_index, dispatch, rank
+from deskapp.core import Config, Item, search, auto_target, walk_index, dispatch, rank, local_index_root, resolve_executable
 
 class CoreTests(unittest.TestCase):
     def item(self, id, name, kind="open", target="C:/foo", **kw):
@@ -81,17 +81,69 @@ class CoreTests(unittest.TestCase):
 
     def test_command_no_shell(self):
         item=self.item("x","Test","command","notepad.exe",args=("a & b",))
-        with patch("deskapp.core.subprocess.Popen") as run:
+        with patch("deskapp.core.subprocess.Popen") as run, patch("deskapp.core.resolve_executable", return_value="C:/Windows/System32/notepad.exe"):
             dispatch(item)
-            self.assertEqual(run.call_args.args[0],["notepad.exe","a & b"])
+            self.assertEqual(run.call_args.args[0],["C:/Windows/System32/notepad.exe","a & b"])
             self.assertFalse(run.call_args.kwargs["shell"])
 
     def test_task_uses_exact_name(self):
         item=self.item("x","Test","task","\\VPN Tool")
-        with patch("deskapp.core.subprocess.run") as run:
+        with patch("deskapp.core.subprocess.run") as run, patch("deskapp.core.system_executable", return_value="schtasks.exe"):
             run.return_value.returncode=0
             dispatch(item)
             self.assertEqual(run.call_args.args[0],["schtasks.exe","/Run","/TN","\\VPN Tool"])
+
+    def test_command_rejects_undeclared_extensions_and_batch_args(self):
+        for target, args in [("unsafe.com", ()), ("tool", ()), ("test.cmd", ("argument",)), ("test.txt", ())]:
+            with self.subTest(target=target), patch("deskapp.core.subprocess.Popen") as popen:
+                with self.assertRaises(ValueError):
+                    dispatch(self.item("x","Test","command",target,args=args))
+                popen.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows executable resolution")
+    def test_exe_never_implicitly_resolves_cwd_and_system_tool_absolute(self):
+        from deskapp.core import system_executable
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            path = root / "desk-ci-nonexistent-82ce.exe"
+            path.touch()
+            with patch("deskapp.core.Path.cwd",return_value=root), patch.dict(os.environ, {"PATH":str(root)}):
+                with self.assertRaises(FileNotFoundError):
+                    resolve_executable(path.name)
+                self.assertEqual(resolve_executable(str(path)),str(path))
+                self.assertEqual(Path(system_executable("schtasks.exe")).parent.name.casefold(), "system32")
+
+    @unittest.skipUnless(os.name == "nt", "Windows root validation")
+    def test_unc_and_mapped_roots_rejected_before_probe(self):
+        import ctypes
+        with patch("deskapp.core.is_reparse") as probe:
+            self.assertFalse(local_index_root(Path(r"\\invalid-server\share\folder")))
+            with patch.object(ctypes.windll.kernel32,"GetDriveTypeW",return_value=4):
+                self.assertFalse(local_index_root(Path(r"Z:\folder")))
+            probe.assert_not_called()
+
+    def test_index_scan_budget_and_overlap(self):
+        with tempfile.TemporaryDirectory() as t:
+            p=Path(t)
+            for i in range(20):
+                (p/f"file-{i}.txt").touch()
+            with patch("deskapp.core.MAX_SCAN_ENTRIES", 3):
+                self.assertEqual(len(walk_index([p])),3)
+            with patch("deskapp.core.MAX_FILES", 4):
+                self.assertEqual(len(walk_index([p])),4)
+            self.assertEqual(len(walk_index([p,p])),20)
+
+    def test_index_root_ancestor_link_not_probed(self):
+        with tempfile.TemporaryDirectory() as t:
+            p=Path(t)
+            child=p/"root"/"link"/"inside"
+            visited=[]
+            def probe(path):
+                visited.append(path)
+                return path.name=="link"
+            with patch("deskapp.core.is_reparse",side_effect=probe):
+                self.assertFalse(local_index_root(child))
+            self.assertNotIn(child,visited)
 
     def test_missing_path(self):
         with self.assertRaises(FileNotFoundError):

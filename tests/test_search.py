@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 from deskapp.core import Item
 from deskapp.search import (edit_distance, parse_query, scoped_catalog,
                             search_with_info, search, layout_variants)
@@ -76,6 +77,28 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(search([a,b,a], "", limit=1), [b])
         self.assertEqual(search([a,b,a], "", recent=["a"]), [a,b])
 
+
+    def test_query_bounds_preserve_literal_and_disable_unbounded_fuzzy(self):
+        from deskapp.search import MAX_QUERY, MAX_FUZZY_WORD
+        long_word="a"*(MAX_FUZZY_WORD+1)
+        record=item("a",long_word)
+        self.assertEqual(search([record],long_word),[record])
+        with patch("deskapp.search.edit_distance") as distance:
+            self.assertEqual(search([record],long_word[:-1]+"b"),[])
+            self.assertEqual(search([record],"a"*(MAX_QUERY+1)),[])
+            distance.assert_not_called()
+
+    def test_repeated_filenames_reuse_fuzzy_distance_per_query(self):
+        from deskapp.search import edit_distance
+        records=[item(str(i),f"Lecture Recording {i:05d}.mp4") for i in range(400)]
+        with patch("deskapp.search.edit_distance", wraps=edit_distance) as distance:
+            result=search_with_info(records,"reocrding")
+            self.assertEqual(result.mode,"fuzzy")
+            self.assertEqual(len(result.items),40)
+            self.assertLess(distance.call_count,10)
+            before=distance.call_count
+            search_with_info(records,"reocrding")
+            self.assertGreater(distance.call_count,before)
 
 if __name__ == "__main__":
     unittest.main()

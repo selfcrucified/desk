@@ -13,6 +13,7 @@ class WindowsUiTests(unittest.TestCase):
     def setUp(self):
         import tkinter as tk
         from deskapp.ui import Desk
+        self.real_poll = Desk.poll
         try:
             self.root = tk.Tk()
         except tk.TclError as exc:
@@ -344,6 +345,44 @@ class WindowsUiTests(unittest.TestCase):
         d.config.widgets = []
         d.rebuild_widgets()
         self.assertFalse(d.widget_bar.frame.grid_info())
+
+
+    def test_repeated_activation_and_stale_completion(self):
+        from deskapp.core import Item
+        d=self.desk
+        item=Item("test","Test","url","https://example.test")
+        # Run worker inline; the queued result is intentionally not consumed yet.
+        class InlineThread:
+            def __init__(self,target,**kwargs): self.target=target
+            def start(self): self.target()
+        with patch("deskapp.ui.threading.Thread",InlineThread), patch("deskapp.ui.dispatch") as dispatch:
+            d.activate(item)
+            self.assertTrue(d.launch_busy)
+            d.activate(item)
+            dispatch.assert_called_once_with(item)
+        d.query.set("new query")
+        with patch.object(self.root,"after"), patch.object(d,"hide") as hide:
+            self.real_poll(d)
+            hide.assert_not_called()
+        self.assertFalse(d.launch_busy)
+        self.assertEqual(d.config.recent[0],item.id)
+
+    def test_modal_confirmation_cannot_hide_or_reenter(self):
+        from deskapp.core import Item
+        d=self.desk
+        item=Item("test","Test","command","notepad.exe")
+        def confirmation(*args,**kwargs):
+            self.assertTrue(d.preparing)
+            d.hide()
+            d.activate(item)
+            return False
+        with patch("deskapp.ui.confirm_plan",side_effect=confirmation) as confirm, patch.object(self.root,"withdraw") as withdraw, patch("deskapp.ui.dispatch") as dispatch:
+            d.activate(item)
+            confirm.assert_called_once()
+            withdraw.assert_not_called()
+            dispatch.assert_not_called()
+        self.assertFalse(d.preparing)
+        self.assertFalse(d.launch_busy)
 
 if __name__ == "__main__":
     unittest.main()

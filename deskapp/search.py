@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from functools import lru_cache
+from heapq import nsmallest
 
 SCOPES = {
     "app": "app", "apps": "app", "прог": "app", "программа": "app",
@@ -19,6 +21,9 @@ RU = "йцукенгшщзхъфывапролджэячсмитьбюё"
 EN_TO_RU = str.maketrans(EN, RU)
 RU_TO_EN = str.maketrans(RU, EN)
 WORD = re.compile(r"[^\W_]+", re.UNICODE)
+MAX_QUERY = 2048
+MAX_FUZZY_TERMS = 8
+MAX_FUZZY_WORD = 48
 APP_SUFFIXES = (".exe", ".lnk", ".msi", ".appref-ms")
 
 
@@ -56,28 +61,39 @@ def scoped_catalog(configured, apps, files, scope=None, windows=()):
     return list(configured) + list(apps) + list(files)
 
 
-def rank(item, q, recent=()):
-    q = norm(q)
-    name = norm(item.name)
-    aliases = norm(item.aliases)
-    detail = norm(item.detail + " " + item.target)
-    if not q:
-        return (0 if item.id in recent else 1, recent.index(item.id) if item.id in recent else 0,
-                0 if item.pinned else 1, name)
+def _literal_scorer(query, recent=()):
+    q = norm(query)
     terms = q.split()
-    if name == q:
-        score = 0
-    elif name.startswith(q):
-        score = 1
-    elif all(t in name for t in terms):
-        score = 2
-    elif all(t in name + " " + aliases for t in terms):
-        score = 3
-    elif all(t in name + " " + aliases + " " + detail for t in terms):
-        score = 5
-    else:
-        return None
-    return (score, 0 if item.pinned else 1, len(name), name)
+    positions = {}
+    for i, ident in enumerate(recent):
+        positions.setdefault(ident, i)
+
+    def score(item):
+        name = norm(item.name)
+        if not q:
+            return (0 if item.id in positions else 1, positions.get(item.id, 0),
+                    0 if item.pinned else 1, name)
+        if name == q:
+            value = 0
+        elif name.startswith(q):
+            value = 1
+        elif all(t in name for t in terms):
+            value = 2
+        else:
+            labels = name + " " + norm(item.aliases)
+            if all(t in labels for t in terms):
+                value = 3
+            else:
+                full = labels + " " + norm(item.detail + " " + item.target)
+                if not all(t in full for t in terms):
+                    return None
+                value = 5
+        return (value, 0 if item.pinned else 1, len(name), name)
+    return score
+
+
+def rank(item, q, recent=()):
+    return _literal_scorer(q, recent)(item)
 
 
 def layout_variants(query):
@@ -109,26 +125,45 @@ def edit_distance(a, b, limit):
     return min(previous[-1], limit + 1)
 
 
-def fuzzy_rank(item, query):
+def _fuzzy_scorer(query):
     terms = WORD.findall(norm(query))
-    if not terms or not any(len(t) >= 4 for t in terms):
+    if (not terms or len(terms) > MAX_FUZZY_TERMS or
+            any(len(t) > MAX_FUZZY_WORD for t in terms) or not any(len(t) >= 4 for t in terms)):
         return None
-    words = WORD.findall(norm(item.name + " " + item.aliases))
-    total = 0
-    for term in terms:
-        limit = 0 if len(term) < 4 else (1 if len(term) < 7 else 2)
-        best = limit + 1
-        for word in words:
-            if term in word:
-                best = 0
-                break
-            if limit and abs(len(term)-len(word)) <= limit:
-                best = min(best, edit_distance(term, word, limit))
-        if best > limit:
-            return None
-        total += best
-    name = norm(item.name)
-    return (total, 0 if item.pinned else 1, len(name), name)
+
+    # Only for this query. Common words in thousands of filenames need one distance,
+    # not thousands; live window titles and query strings are never cached across searches.
+    letters = {term: set(term) for term in terms}
+
+    @lru_cache(maxsize=8192)
+    def distance(term, word, limit):
+        if letters[term].isdisjoint(word):
+            return limit + 1
+        return edit_distance(term, word, limit)
+
+    def score(item):
+        words = WORD.findall(norm(item.name + " " + item.aliases))
+        total = 0
+        for term in terms:
+            limit = 0 if len(term) < 4 else (1 if len(term) < 7 else 2)
+            best = limit + 1
+            for word in words:
+                if term in word:
+                    best = 0
+                    break
+                if limit and abs(len(term)-len(word)) <= limit:
+                    best = min(best, distance(term, word, limit))
+            if best > limit:
+                return None
+            total += best
+        name = norm(item.name)
+        return (total, 0 if item.pinned else 1, len(name), name)
+    return score
+
+
+def fuzzy_rank(item, query):
+    scorer = _fuzzy_scorer(query)
+    return scorer(item) if scorer is not None else None
 
 
 @dataclass(frozen=True)
@@ -139,6 +174,8 @@ class SearchResult:
 
 
 def search_with_info(items, query, recent=(), limit=40):
+    if len(query) > MAX_QUERY or limit <= 0:
+        return SearchResult([])
     # De-duplicate before scoring so each item can appear only once.
     unique = []
     seen = set()
@@ -147,21 +184,22 @@ def search_with_info(items, query, recent=(), limit=40):
             unique.append(item)
             seen.add(item.id)
 
-    def collect(scorer, q):
-        ranked = [(key, item) for item in unique if (key := scorer(item, q)) is not None]
-        ranked.sort(key=lambda pair: pair[0])
-        return [item for _, item in ranked[:limit]]
+    def collect(scorer):
+        if scorer is None:
+            return []
+        ranked = ((key, item) for item in unique if (key := scorer(item)) is not None)
+        return [item for _, item in nsmallest(limit, ranked, key=lambda pair: pair[0])]
 
-    exact = collect(lambda i, q: rank(i, q, recent), query)
+    exact = collect(_literal_scorer(query, recent))
     if exact or not query.strip():
         return SearchResult(exact)
     variants = layout_variants(query)
     for variant in variants:
-        matched = collect(lambda i, q: rank(i, q, recent), variant)
+        matched = collect(_literal_scorer(variant, recent))
         if matched:
             return SearchResult(matched, "layout", variant)
     for candidate in (query, *variants):
-        matched = collect(fuzzy_rank, candidate)
+        matched = collect(_fuzzy_scorer(candidate))
         if matched:
             return SearchResult(matched, "fuzzy", candidate)
     return SearchResult([])

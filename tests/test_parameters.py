@@ -43,7 +43,7 @@ class ParameterTests(unittest.TestCase):
         self.assertEqual(resolved.args, ("--file",value,value,"{файл}","--literal={mode}"))
         self.assertFalse(resolved.prompt_args)
         self.assertTrue(item.prompt_args)
-        with patch("deskapp.core.subprocess.Popen") as popen:
+        with patch("deskapp.core.subprocess.Popen") as popen, patch("deskapp.core.resolve_executable", return_value="notepad.exe"):
             dispatch(resolved)
             self.assertEqual(popen.call_args.args[0],["notepad.exe",*resolved.args])
             self.assertIs(popen.call_args.kwargs["shell"],False)

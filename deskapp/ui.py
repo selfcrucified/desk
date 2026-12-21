@@ -12,7 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import VERSION, PUBLISHER
-from .core import Config, Item, SETTINGS, auto_target, defaults, dispatch, new_id, system_items, builtin_web_items, scene_items, favorite_items, toggle_pin, walk_index, windows_app_roots
+from .core import Config, Item, SETTINGS, auto_target, defaults, dispatch, new_id, system_items, builtin_web_items, scene_items, favorite_items, toggle_pin, walk_index, windows_app_roots, command_extension
 from .win import Metrics, Tray, IS_WINDOWS
 from .network import RateSampler, NetworkReading, NETWORK_KEYS
 from .search import parse_query, scoped_catalog, search_with_info, SCOPE_LABELS
@@ -43,6 +43,9 @@ class Desk:
         self.window_scope = False
         self.window_refs = {}
         self.window_busy = False
+        self.launch_busy = False
+        self.preparing = False
+        self.view_generation = 0
         self.window_dialog = None
         self.tool_result = None
         self.metrics = Metrics()
@@ -248,7 +251,7 @@ class Desk:
         try:
             self.config.save()
             return True
-        except OSError as exc:
+        except (OSError, ValueError, TypeError) as exc:
             self.status("Ошибка сохранения: " + str(exc), True)
             return False
 
@@ -519,7 +522,7 @@ class Desk:
             self.render()
 
     def open_window_layout(self):
-        if self.window_busy or self.scene_running:
+        if self.window_busy or self.scene_running or self.launch_busy:
             self.status("Сначала дождись завершения текущего действия.",True)
             return
         if self.window_dialog and self.window_dialog.winfo_exists():
@@ -529,17 +532,18 @@ class Desk:
         self.window_dialog=dialog.window
 
     def begin_window_action(self, worker, label, hide=False):
-        if self.window_busy or self.scene_running:
+        if self.window_busy or self.scene_running or self.launch_busy:
             self.status("Сначала дождись завершения текущего действия.",True)
             return
         self.window_busy=True
+        view = self.action_view()
         self.status(label+"…")
         def run():
             try:
                 result=worker()
             except Exception as exc:
                 result=LayoutResult(0,1,str(exc))
-            self.events.put(("window-action",result,label,hide))
+            self.events.put(("window-action",result,label,hide,view))
         threading.Thread(target=run,daemon=True,name="desk-windows").start()
 
     def window_action(self,window,action):
@@ -559,12 +563,18 @@ class Desk:
         self.begin_window_action(work,"Раскладка",hide=True)
 
     def activate(self, item):
-        if self.window_busy:
-            self.status("Дождись завершения действия с окнами.",True)
+        if self.preparing or self.root.grab_current() is not None:
             return
-        if self.scene_running:
-            self.status("Сценарий уже выполняется. Дождись завершения или отмени.", True)
+        if self.window_busy or self.scene_running or self.launch_busy:
+            self.status("Дождись завершения текущего действия.", True)
             return
+        self.preparing = True
+        try:
+            self._activate(item)
+        finally:
+            self.preparing = False
+
+    def _activate(self, item):
         if item.kind == "scene":
             self.start_scene(item.id)
             return
@@ -579,6 +589,7 @@ class Desk:
         if item.kind == "auto":
             target = auto_target(item, self.apps)
             if not target:
+                self.preparing = False
                 self.open_settings(item)
                 return
         if not IS_WINDOWS:
@@ -599,14 +610,16 @@ class Desk:
         if target.kind == "open" and Path(target.target).suffix.casefold() in (".ps1", ".bat", ".cmd", ".exe", ".msi", ".vbs", ".js", ".py"):
             if not messagebox.askyesno("Запустить файл?", target.target, parent=self.root):
                 return
+        view = self.action_view()
+        self.launch_busy = True
+        self.status("Открываю: " + item.name)
         def run():
             try:
                 dispatch(target)
-                self.events.put(("launched", item.id))
+                self.events.put(("launched", item.id, view))
             except Exception as exc:
-                self.events.put(("launch-error", str(exc)))
-        threading.Thread(target=run, daemon=True).start()
-        self.status("Открываю: " + item.name)
+                self.events.put(("launch-error", str(exc) or type(exc).__name__))
+        threading.Thread(target=run, daemon=True, name="desk-launch").start()
 
     def start_scene(self, scene_id):
         if not IS_WINDOWS:
@@ -635,6 +648,7 @@ class Desk:
         self.cancel_scene_button.pack(side="right", before=self.notice, padx=(self.px(4),0))
         self.resize_to_content()
         cancel = self.scene_cancel
+        view = self.action_view()
         def worker():
             progress=lambda done,total,name:self.events.put(("scene-progress",done,total,name))
             if scene.layout:
@@ -643,7 +657,7 @@ class Desk:
                                      lambda phase:self.events.put(("scene-phase",phase)))
             else:
                 result=run_plan(plan,dispatch,scene.delay_ms,cancel,progress)
-            self.events.put(("scene-done", scene.id, result))
+            self.events.put(("scene-done", scene.id, result, view))
         threading.Thread(target=worker, daemon=True, name="desk-scene").start()
 
     def cancel_scene(self):
@@ -656,19 +670,38 @@ class Desk:
         self.root.update_idletasks()
         self.root.geometry(f"{max(self.root.winfo_width(), self.root.winfo_reqwidth())}x{self.root.winfo_reqheight()}")
 
+    def action_view(self):
+        return self.view_generation, self.query.get()
+
+    def hide_after_action(self, view):
+        if view == self.action_view():
+            self.hide()
+
+    def modal_active(self):
+        modal = self.root.grab_current()
+        if modal is not None:
+            modal.winfo_toplevel().lift()
+            return True
+        return self.preparing
+
     def show(self):
-        if self.closing:
+        if self.closing or self.modal_active():
             return
+        if self.root.state() == "withdrawn":
+            self.view_generation += 1
         self.root.deiconify()
         self.root.lift()
-        self.entry.focus_force()
         if self.settings_window and self.settings_window.winfo_exists():
             self.settings_window.lift()
+        else:
+            self.entry.focus_force()
         self.snapshot.clock = datetime.now()
         self.widget_bar.refresh()
         self.status(self.scene_status if self.scene_running else "Введи название, файловый путь или ключевое слово.")
 
     def hide(self):
+        if self.modal_active():
+            return
         if self.panel_dialog and self.panel_dialog.winfo_exists():
             self.panel_dialog.lift()
             return
@@ -681,6 +714,7 @@ class Desk:
         if not self.tray.hotkey and not self.tray.has_icon:
             self.status("Нет доступной горячей клавиши или трея; окно нельзя скрыть.", True)
             return
+        self.view_generation += 1
         self.root.withdraw()
         self.reset_network()
         self.query.set("")
@@ -822,12 +856,12 @@ class Desk:
                         self.widget_bar.refresh()
                 elif kind == "window-action":
                     self.window_busy=False
-                    result,label,hide=event[1:]
+                    result,label,hide,view=event[1:]
                     self.refresh_window_list()
                     if result.success:
                         self.status(f"{label}: запрос отправлен ({result.requested}/{result.total})")
                         if hide:
-                            self.hide()
+                            self.hide_after_action(view)
                     else:
                         self.status(f"{label}: {result.requested}/{result.total} · {result.error}",True)
                         messagebox.showwarning("DESK. · Окна",
@@ -854,7 +888,7 @@ class Desk:
                         if result.layout_total:
                             summary+=f" · окон {result.placed}/{result.layout_total} · повторно использовано {result.reused}"
                         self.status(summary)
-                        self.hide()
+                        self.hide_after_action(event[3])
                     elif result.cancelled:
                         self.status(f"Отменено: шаги {result.completed}/{result.total} · окна {result.placed}/{result.layout_total}")
                     else:
@@ -864,11 +898,14 @@ class Desk:
                             summary+=f"Переиспользовано: {result.reused}\nЗапрошено размещений: {result.placed}/{result.layout_total}\n"
                         messagebox.showerror("Сценарий остановлен", summary+f"{result.failed_name}: {result.error}", parent=self.root)
                 elif kind == "launched":
+                    self.launch_busy = False
                     self.config.remember(event[1])
                     self.save()
                     self.render()
-                    self.hide()
+                    self.status("Запрос на запуск отправлен.")
+                    self.hide_after_action(event[2])
                 elif kind == "launch-error":
+                    self.launch_busy = False
                     self.status("Не удалось открыть: " + event[1], True)
                     messagebox.showerror("DESK.", event[1], parent=self.root)
         self.root.after(60 if self.root.state() != "withdrawn" else 180, self.poll)
@@ -891,6 +928,8 @@ class Desk:
         self.panel_dialog=dialog.window
 
     def open_settings(self, item=None):
+        if self.modal_active():
+            return
         self.show()
         if self.settings_window and self.settings_window.winfo_exists():
             self.settings_window.lift()
@@ -1085,6 +1124,8 @@ class Settings:
                 record = Item.from_dict({"id":item.id if item else new_id(), "name":name.get().strip(),
                          "kind":kind.get(),"target":target.get().strip(),"detail":detail.get().strip(),
                          "aliases":aliases.get().strip(),"args":json.loads(args.get()),"pinned":pinned.get(),"prompt_args":prompt_args.get()})
+                if record.kind == "command":
+                    command_extension(record.target, record.args)
             except (ValueError, TypeError) as exc:
                 messagebox.showerror("Проверь поля",str(exc),parent=ed)
                 return
