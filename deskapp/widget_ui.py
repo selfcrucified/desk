@@ -21,23 +21,31 @@ class WidgetBar:
             child.destroy()
         for column in range(len(WIDGET_LABELS)):
             self.frame.grid_columnconfigure(column, weight=0, uniform="")
+        for row in range(2):
+            self.frame.grid_rowconfigure(row, weight=0, uniform="")
         self.labels.clear()
-        for column, key in enumerate(d.config.widgets):
+        count = len(d.config.widgets)
+        columns = min(5, count) if count <= 5 else (count+1)//2
+        row_heights = {}
+        for index, key in enumerate(d.config.widgets):
+            row, column = divmod(index, columns)
             self.frame.grid_columnconfigure(column, weight=1, uniform="widgets")
+            self.frame.grid_rowconfigure(row, weight=1, uniform="widgetRows")
             card = tk.Frame(self.frame, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
-            card.grid(row=0, column=column, padx=(0, d.px(5)) if column < len(d.config.widgets)-1 else 0,
-                      sticky="nsew")
+            card.grid(row=row, column=column, padx=(0, d.px(5)) if column < columns-1 else 0,
+                      pady=(0,d.px(5)) if row == 0 and count > columns else 0, sticky="nsew")
             name = d.label(card, "", MUTED, 9, SURFACE, anchor="w")
             name.pack(fill="x", padx=d.px(9), pady=(d.px(4), 0))
             value = d.label(card, "—", FG, 11, SURFACE, "bold", anchor="w")
             value.pack(fill="x", padx=d.px(9), pady=(0, d.px(4)))
             self.labels[key] = (name, value)
-        self.frame.grid_rowconfigure(0, weight=1)
+            row_heights.setdefault(row, []).append(card)
         self.refresh()
         self.frame.update_idletasks()
-        # Tk font metrics vary with the installed font and monitor DPI.
-        requested = max((card.winfo_reqheight() for card in self.frame.winfo_children()), default=0)
-        self.frame.configure(height=max(d.px(58), requested))
+        # Equal-height rows, each sized for the installed font and monitor DPI.
+        requested = max((card.winfo_reqheight() for cards in row_heights.values() for card in cards), default=0)
+        rows = len(row_heights)
+        self.frame.configure(height=max(d.px(58), requested)*rows + max(0,rows-1)*d.px(5))
 
     def refresh(self):
         colors = {"normal": FG, "alert": RED, "success": SUCCESS, "muted": DIM}

@@ -6,8 +6,19 @@ import os
 import re
 import shutil
 
-WIDGET_LABELS = {"cpu": "CPU", "ram": "RAM", "vpn": "VPN · адаптер", "clock": "Время", "disk": "Свободно на диске"}
-DEFAULT_WIDGETS = ("cpu", "ram", "vpn", "clock")
+WIDGET_LABELS = {"cpu": "CPU", "ram": "RAM", "disk": "Свободно на диске", "vpn": "VPN · адаптер",
+                 "network": "Интернет · ОС", "rx": "↓ Мбит/с", "tx": "↑ Мбит/с", "clock": "Время"}
+DEFAULT_WIDGETS = ("cpu", "ram", "disk", "vpn", "network", "rx", "tx", "clock")
+WIDGET_REVISION = 2
+NEW_NETWORK_WIDGETS = ("network", "rx", "tx")
+
+
+def upgrade_widgets(values, revision):
+    validated = validate_widgets(values)
+    # Respect an intentionally hidden strip and existing order. Add new widgets once.
+    if revision is None and validated:
+        validated.extend(k for k in NEW_NETWORK_WIDGETS if k not in validated)
+    return validated
 
 
 def normalize_drive(value):
@@ -56,6 +67,9 @@ class Snapshot:
     vpn: str = "не определён"
     disk: DiskValue | None = None
     clock: datetime | None = None
+    network: str = "unknown"
+    rx_mbps: float | None = None
+    tx_mbps: float | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +90,13 @@ def readings(snapshot, keys, drive="C:"):
         elif key == "vpn":
             value, tone = {"адаптер UP": ("UP", "success"), "адаптер DOWN": ("DOWN", "muted")}.get(snapshot.vpn, ("—", "muted"))
             out[key] = WidgetValue(label, value, tone)
+        elif key == "network":
+            value, tone = {"internet": ("Онлайн", "success"), "local": ("Только LAN", "alert"),
+                           "offline": ("Офлайн", "alert"), "limited": ("Ограничен", "alert")}.get(snapshot.network, ("—", "muted"))
+            out[key] = WidgetValue(label, value, tone)
+        elif key in ("rx", "tx"):
+            speed = getattr(snapshot, key+"_mbps")
+            out[key] = WidgetValue(label, "—" if speed is None else f"{speed:.1f}", "muted" if speed is None else "normal")
         elif key == "clock":
             out[key] = WidgetValue(label, (snapshot.clock or datetime.now()).strftime("%H:%M"))
         elif key == "disk":

@@ -173,6 +173,26 @@ class WindowsUiTests(unittest.TestCase):
         self.assertNotEqual(d.config.scenes[0].id,original.id)
         manager.window.destroy()
 
+    def test_network_widgets_wrap_and_reset(self):
+        from deskapp.widgets import DEFAULT_WIDGETS
+        d = self.desk
+        d.config.widgets = list(DEFAULT_WIDGETS)
+        d.snapshot.network = "internet"
+        d.snapshot.rx_mbps = 12.3
+        d.snapshot.tx_mbps = 4.5
+        d.rebuild_widgets()
+        self.assertEqual(len(d.widget_bar.labels),8)
+        cards = d.widget_bar.frame.winfo_children()
+        self.assertEqual([int(c.grid_info()["row"]) for c in cards],[0,0,0,0,1,1,1,1])
+        self.assertGreaterEqual(int(d.widget_bar.frame.cget("height")),2*d.px(58))
+        self.assertEqual(d.widget_bar.labels["rx"][1].cget("text"),"12.3")
+        self.assertEqual(d.widget_bar.labels["network"][1].cget("text"),"Онлайн")
+        d.reset_network()
+        d.widget_bar.refresh()
+        self.assertEqual(d.widget_bar.labels["rx"][1].cget("text"),"—")
+        d.query.set("speedtest")
+        self.assertEqual(d.results[0].id,"web-speedtest")
+
     def test_widget_settings_order_and_hide(self):
         from deskapp.widget_ui import WidgetSettings
         d = self.desk
@@ -181,6 +201,8 @@ class WindowsUiTests(unittest.TestCase):
         target = "K:" if "K:" in drives else drives[0]
         usage = disk_usage(target)
         self.assertIsInstance(usage, DiskValue)
+        d.config.widgets = ["cpu","ram","vpn","clock"]
+        d.rebuild_widgets()
         dlg = WidgetSettings(d, self.root)
         dlg.window.withdraw()
         dlg.listbox.selection_clear(0, "end")

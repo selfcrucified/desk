@@ -14,7 +14,7 @@ from typing import Iterable
 
 from .search import norm, rank, search
 from .system_actions import ACTIONS, open_action
-from .widgets import DEFAULT_WIDGETS, validate_widgets, normalize_drive
+from .widgets import DEFAULT_WIDGETS, WIDGET_REVISION, validate_widgets, upgrade_widgets, normalize_drive
 from .scenarios import Scene, validate_scenes
 from .parameters import parameter_names
 
@@ -67,6 +67,11 @@ class Item:
 def system_items():
     return [Item("system-"+a.key, a.name, "system", a.key, "Параметры Windows", a.aliases) for a in ACTIONS.values()]
 
+def builtin_web_items():
+    return [Item("web-speedtest", "Тест скорости интернета", "url", "https://speed.cloudflare.com/",
+                 "Замер по запросу · браузер", "speedtest speed test пинг интернет скорость сети спидтест")]
+
+
 def scene_items(scenes):
     return [Item(s.id, s.name, "scene", s.id, f"Сценарий · {len(s.steps)} действ.", s.aliases, pinned=s.pinned) for s in scenes]
 
@@ -107,7 +112,7 @@ class Config:
             raise ValueError("Некорректные поисковые папки.")
         if not isinstance(recent, list) or not all(isinstance(x, str) for x in recent):
             raise ValueError("Некорректная история.")
-        widgets = validate_widgets(data.get("widgets", list(DEFAULT_WIDGETS)))
+        widgets = upgrade_widgets(data.get("widgets", list(DEFAULT_WIDGETS)), data.get("widget_revision"))
         disk_drive = normalize_drive(data.get("disk_drive", os.getenv("SystemDrive", "C:")))
         scenes = validate_scenes(data.get("scenes", []), {x.id for x in items})
         return cls(items, roots, recent[:20], widgets, disk_drive, scenes)
@@ -116,7 +121,7 @@ class Config:
         path.parent.mkdir(parents=True, exist_ok=True)
         data = {"schema": 1, "items": [asdict(x) for x in self.items],
                 "roots": self.roots, "recent": self.recent[:20],
-                "widgets": validate_widgets(self.widgets), "disk_drive": normalize_drive(self.disk_drive),
+                "widgets": validate_widgets(self.widgets), "widget_revision": WIDGET_REVISION, "disk_drive": normalize_drive(self.disk_drive),
                 "scenes": [asdict(s) for s in validate_scenes([asdict(s) for s in self.scenes], {i.id for i in self.items})]}
         for item in self.items:
             parameter_names(item)

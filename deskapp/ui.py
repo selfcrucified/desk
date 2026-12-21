@@ -12,8 +12,9 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import VERSION, PUBLISHER
-from .core import Config, Item, SETTINGS, auto_target, defaults, dispatch, new_id, system_items, scene_items, walk_index, windows_app_roots
-from .win import Metrics, Tray, IS_WINDOWS, vpn_adapter_status
+from .core import Config, Item, SETTINGS, auto_target, defaults, dispatch, new_id, system_items, builtin_web_items, scene_items, walk_index, windows_app_roots
+from .win import Metrics, Tray, IS_WINDOWS
+from .network import RateSampler, NetworkReading, NETWORK_KEYS
 from .search import parse_query, scoped_catalog, search_with_info, SCOPE_LABELS
 from .widgets import Snapshot, disk_usage
 from .widget_ui import WidgetBar, WidgetSettings
@@ -41,8 +42,9 @@ class Desk:
         self.disk_busy = False
         self.last_disk = 0
         self.sampled_drive = None
-        self.last_vpn = 0
-        self.vpn_busy = False
+        self.network_sampler = RateSampler()
+        self.network_busy = False
+        self.network_generation = 0
         self.settings_window = None
         self.closing = False
         self.scene_running = False
@@ -234,7 +236,7 @@ class Desk:
 
     def configured_catalog(self):
         ids = {i.id for i in self.config.items}
-        return self.config.items + [i for i in system_items() if i.id not in ids]
+        return self.config.items + [i for i in system_items() + builtin_web_items() if i.id not in ids]
 
     def catalog(self):
         return scene_items(self.config.scenes) + self.configured_catalog() + self.apps + self.files
@@ -534,6 +536,7 @@ class Desk:
             self.status("Нет доступной горячей клавиши или трея; окно нельзя скрыть.", True)
             return
         self.root.withdraw()
+        self.reset_network()
         self.query.set("")
 
     def reindex(self):
@@ -556,7 +559,17 @@ class Desk:
                     self.events.put(("index-error", gen, str(exc)))
         threading.Thread(target=worker, daemon=True, name="desk-index").start()
 
+    def reset_network(self):
+        self.network_generation += 1
+        self.network_busy = False
+        self.network_sampler = RateSampler()
+        self.snapshot.network = "unknown"
+        self.snapshot.vpn = "не определён"
+        self.snapshot.rx_mbps = self.snapshot.tx_mbps = None
+
     def rebuild_widgets(self, resize=True):
+        if not NETWORK_KEYS.intersection(self.config.widgets):
+            self.reset_network()
         if self.sampled_drive != self.config.disk_drive:
             self.snapshot.disk = None
             self.last_disk = 0
@@ -579,12 +592,16 @@ class Desk:
                 self.snapshot.cpu, self.snapshot.ram = self.metrics.read()
             self.snapshot.clock = datetime.now()
             now = time.monotonic()
-            if "vpn" in keys and not self.vpn_busy and now - self.last_vpn > 20:
-                self.vpn_busy = True
-                self.last_vpn = now
-                def work():
-                    self.events.put(("vpn", vpn_adapter_status()))
-                threading.Thread(target=work, daemon=True).start()
+            if NETWORK_KEYS.intersection(keys) and not self.network_busy:
+                self.network_busy = True
+                sampler, generation = self.network_sampler, self.network_generation
+                def sample_network():
+                    try:
+                        value = sampler.read()
+                    except Exception:
+                        value = NetworkReading()
+                    self.events.put(("network", generation, value))
+                threading.Thread(target=sample_network, daemon=True, name="desk-network").start()
             if "disk" in keys and not self.disk_busy and (self.sampled_drive != self.config.disk_drive or now-self.last_disk > 15):
                 self.disk_busy = True
                 drive = self.config.disk_drive
@@ -634,9 +651,12 @@ class Desk:
                 elif kind == "tray-error":
                     self.hotkey_label.configure(text="Трей недоступен")
                     self.status("Трей недоступен: " + event[1], True)
-                elif kind == "vpn":
-                    self.vpn_busy = False
-                    self.snapshot.vpn = event[1]
+                elif kind == "network" and event[1] == self.network_generation:
+                    self.network_busy = False
+                    value = event[2]
+                    self.snapshot.vpn = value.vpn
+                    self.snapshot.network = value.state
+                    self.snapshot.rx_mbps, self.snapshot.tx_mbps = value.rx_mbps, value.tx_mbps
                     self.widget_bar.refresh()
                 elif kind == "disk":
                     self.disk_busy = False

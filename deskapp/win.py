@@ -3,7 +3,6 @@ from __future__ import annotations
 import ctypes as C
 from ctypes import wintypes as W
 import os
-import subprocess
 import threading
 import time
 
@@ -254,19 +253,3 @@ class Metrics:
         mem.dwLength = C.sizeof(mem)
         return cpu, mem.dwMemoryLoad if memory_status(C.byref(mem)) else None
 
-def vpn_adapter_status():
-    """Only shows link state, never claims internet traffic is protected."""
-    if not IS_WINDOWS:
-        return "—"
-    cmd = (
-        "$a=@(Get-NetAdapter -IncludeHidden -ErrorAction Stop | Where-Object "
-        "{($_.Name + ' ' + $_.InterfaceDescription) -match 'Amnezia|WireGuard|sara-george'}); "
-        "if ($a.Count -eq 0) {'unknown'} elseif (@($a | Where-Object Status -eq 'Up').Count -gt 0) {'up'} else {'down'}"
-    )
-    try:
-        p = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd],
-                           capture_output=True, text=True, timeout=8,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        return {"up": "адаптер UP", "down": "адаптер DOWN"}.get(p.stdout.strip(), "не определён")
-    except (OSError, subprocess.SubprocessError):
-        return "не определён"
