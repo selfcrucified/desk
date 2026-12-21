@@ -28,8 +28,8 @@ from .windowing import ACTIONS as WINDOW_ACTIONS, list_windows, perform, build_l
 from .window_ui import WindowLayoutDialog, window_label
 
 from .theme import BG, SURFACE, RAISED, HOVER, BORDER, FG, MUTED, DIM, RED, DEEP, SUCCESS
+from .font_assets import ASSETS, choose_ui_family
 
-ASSETS = Path(__file__).resolve().parents[1] / "assets"
 
 
 class Desk:
@@ -71,7 +71,7 @@ class Desk:
         except (ValueError, KeyError, OSError, TypeError) as exc:
             self.config = Config()
             self.loading_error = str(exc)
-        self.family = next((f for f in ("Inter Variable", "Inter", "Segoe UI") if f in font.families(root)), "TkDefaultFont")
+        self.family = choose_ui_family(root)
         self.scale = max(.75, min(2.5, root.winfo_fpixels("1i") / 96))
         self.tray = Tray(self.events, ASSETS / "desk.ico", self.config.panel.hotkey)
         self.tray.start()

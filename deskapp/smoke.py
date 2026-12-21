@@ -9,12 +9,14 @@ import tempfile
 import time
 import traceback
 import tkinter as tk
+from tkinter import font
 
 from . import VERSION
 from .core import Config
 from .runtime import external_process_environment
 from .ui import Desk, ASSETS
-from .win import IS_WINDOWS, configure_dpi, install_font, single_instance
+from .win import IS_WINDOWS, configure_dpi, single_instance
+from .font_assets import install_ui_fonts, UI_FAMILY, STATIC_FACES
 
 
 def run_self_test(report_path):
@@ -35,10 +37,10 @@ def run_self_test(report_path):
             (fixture / "HX-Smoke-Lecture.txt").write_text("CI fixture", encoding="utf-8")
             Config(roots=[str(fixture)]).save(config_path)
 
-            for name in ("desk.ico", "InterVariable.ttf", "OFL.txt"):
+            for name in ("desk.ico", "InterVariable.ttf", "OFL.txt", *STATIC_FACES):
                 if not (ASSETS / name).is_file():
                     raise RuntimeError("Missing bundled resource: " + name)
-            if not install_font(ASSETS / "InterVariable.ttf"):
+            if not install_ui_fonts():
                 raise RuntimeError("Private font registration failed.")
             root = tk.Tk()
             root.withdraw()
@@ -63,6 +65,11 @@ def run_self_test(report_path):
                     if desk.loading_error or not desk.tray.hwnd or not (desk.tray.hotkey or desk.tray.has_icon):
                         raise RuntimeError("The tray/hotkey or configuration failed to initialize.")
                     root.iconbitmap(str(ASSETS / "desk.ico"))
+                    regular = font.Font(root=root, family=desk.family, size=11).actual()
+                    bold = font.Font(root=root, family=desk.family, size=13, weight="bold").actual()
+                    if (desk.family != UI_FAMILY or regular["family"] != UI_FAMILY or
+                            bold["family"] != UI_FAMILY or bold["weight"] != "bold"):
+                        raise RuntimeError(f"Inter face resolution failed: {regular!r}, {bold!r}")
                     if not root.winfo_viewable() or root.title() != "DESK.":
                         raise RuntimeError("The main window is unavailable.")
                     desk.query.set("file:HX-Smoke-Lecture")
@@ -102,7 +109,7 @@ def run_self_test(report_path):
                     if root.state() == "withdrawn":
                         raise RuntimeError("Show failed.")
                     result.update(ok=True, tk=str(root.tk.call("info", "patchlevel")),
-                                  family=desk.family, hotkey=desk.tray.hotkey,
+                                  family=desk.family, bold_family=bold["family"], hotkey=desk.tray.hotkey,
                                   tray_icon=desk.tray.has_icon, widgets=len(desk.widget_bar.labels),
                                   index_fixture=True, config_roundtrip=True, hide_show=True,
                                   dll_environment=True)

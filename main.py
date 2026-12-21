@@ -1,11 +1,11 @@
-from pathlib import Path
 import logging
 import sys
 import tkinter as tk
 from tkinter import messagebox
 
 from deskapp.core import SETTINGS
-from deskapp.win import configure_dpi, install_font, single_instance, IS_WINDOWS
+from deskapp.win import configure_dpi, single_instance, IS_WINDOWS
+from deskapp.font_assets import install_ui_fonts, UI_FAMILY
 from deskapp.ui import Desk
 
 
@@ -16,7 +16,7 @@ def main():
         return
     root = desk = None
     try:
-        if not install_font(Path(__file__).resolve().parent / "assets" / "InterVariable.ttf") and IS_WINDOWS:
+        if not install_ui_fonts() and IS_WINDOWS:
             logging.warning("Private Inter font unavailable; using font fallback.")
         root = tk.Tk()
         root.withdraw()
@@ -25,6 +25,8 @@ def main():
             logging.error("Tk callback failed", exc_info=(exc, value, tb))
         root.report_callback_exception = callback_error
         desk = Desk(root)
+        if IS_WINDOWS and desk.family != UI_FAMILY:
+            logging.warning("DESK used font fallback: %s", desk.family)
         root.mainloop()
     except Exception as exc:
         logging.exception("Fatal DESK error")
