@@ -11,7 +11,7 @@ from .theme import BG, SURFACE, RAISED, BORDER, FG, MUTED, DIM, RED, DEEP, SUCCE
 class WidgetBar:
     def __init__(self, desk, parent):
         self.d = desk
-        self.frame = tk.Frame(parent, bg=BG, height=desk.px(49))
+        self.frame = tk.Frame(parent, bg=BG, height=desk.px(58))
         self.frame.grid_propagate(False)
         self.labels = {}
 
@@ -34,6 +34,10 @@ class WidgetBar:
             self.labels[key] = (name, value)
         self.frame.grid_rowconfigure(0, weight=1)
         self.refresh()
+        self.frame.update_idletasks()
+        # Tk font metrics vary with the installed font and monitor DPI.
+        requested = max((card.winfo_reqheight() for card in self.frame.winfo_children()), default=0)
+        self.frame.configure(height=max(d.px(58), requested))
 
     def refresh(self):
         colors = {"normal": FG, "alert": RED, "success": SUCCESS, "muted": DIM}

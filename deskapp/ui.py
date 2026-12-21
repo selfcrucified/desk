@@ -437,7 +437,7 @@ class Desk:
             self.widget_bar.frame.grid_remove()
         if resize:
             self.root.update_idletasks()
-            self.root.geometry(f"{self.root.winfo_width()}x{self.root.winfo_reqheight()}")
+            self.root.geometry(f"{max(self.root.winfo_width(), self.root.winfo_reqwidth())}x{self.root.winfo_reqheight()}")
 
     def update_status(self):
         if self.closing:
