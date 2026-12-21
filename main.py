@@ -44,7 +44,9 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
+    if sys.argv[1:2] == ["--self-test"]:
+        if len(sys.argv) != 3:
+            raise SystemExit(2)
         from deskapp.smoke import run_self_test
         raise SystemExit(run_self_test(sys.argv[2]))
     SETTINGS.parent.mkdir(parents=True, exist_ok=True)

@@ -84,7 +84,7 @@ def scene_items(scenes):
 def defaults():
     return [
         Item("flow", "FLOW", "auto", "FLOW", "Система", "флоу", pinned=True),
-        Item("notes", "NOTES", "auto", "NOTES", "Заметки", "нотес записи", pinned=True),
+        Item("notes", "NOTES", "url", "https://selfcrucified.github.io/notes/", "Заметки", "нотес записи", pinned=True),
         Item("lecture", "LECTURE", "auto", "LECTURE", "Лекции", "лекчер видео", pinned=True),
         Item("vpn", "VPN", "auto", "AmneziaWG", "Подключение", "впн запред amnezia", pinned=True),
         Item("tasks", "Процессы", "command", "taskmgr.exe", "Диспетчер задач", "task manager", pinned=True),
