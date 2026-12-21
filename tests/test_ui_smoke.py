@@ -80,6 +80,31 @@ class WindowsUiTests(unittest.TestCase):
             dispatch.assert_not_called()
         self.assertFalse(d.scene_running)
 
+    def test_quicktools_render_and_copy_without_user_clipboard(self):
+        d = self.desk
+        d.query.set("=2+2")
+        self.root.update_idletasks()
+        self.assertEqual(d.tool_result.value, "4")
+        self.assertEqual(d.tool_value.cget("text"), "4")
+        self.assertEqual(d.results, [])
+        self.assertEqual(d.tool_panel.winfo_manager(), "pack")
+        with patch.object(self.root,"clipboard_clear") as clear, patch.object(self.root,"clipboard_append") as append:
+            d.activate_selected()
+            clear.assert_called_once()
+            append.assert_called_once_with("4")
+        d.query.set("conv: 25 psi to bar")
+        self.assertEqual(d.tool_result.copy_text,"1.72368932329 bar")
+        d.query.set("=1/0")
+        self.assertTrue(d.tool_result.error)
+        self.assertEqual(d.tool_copy_button.winfo_manager(), "")
+        with patch.object(self.root,"clipboard_append") as append:
+            d.activate_selected()
+            append.assert_not_called()
+        d.query.set("sys:звук")
+        self.assertIsNone(d.tool_result)
+        self.assertEqual(d.results[0].id,"system-sound")
+        self.assertEqual(d.tool_panel.winfo_manager(), "")
+
     def test_widget_settings_order_and_hide(self):
         from deskapp.widget_ui import WidgetSettings
         d = self.desk

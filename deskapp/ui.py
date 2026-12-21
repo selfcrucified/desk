@@ -11,7 +11,7 @@ from tkinter import filedialog, font, messagebox, ttk
 from dataclasses import replace
 from pathlib import Path
 
-from . import VERSION
+from . import VERSION, PUBLISHER
 from .core import Config, Item, SETTINGS, auto_target, defaults, dispatch, new_id, system_items, scene_items, walk_index, windows_app_roots
 from .win import Metrics, Tray, IS_WINDOWS, vpn_adapter_status
 from .search import parse_query, scoped_catalog, search_with_info, SCOPE_LABELS
@@ -19,6 +19,7 @@ from .widgets import Snapshot, disk_usage
 from .widget_ui import WidgetBar, WidgetSettings
 from .scenario_ui import ScenarioSettings, confirm_plan
 from .scenarios import build_plan, run_plan, plan_preview
+from .quicktools import query_tool
 
 from .theme import BG, SURFACE, RAISED, HOVER, BORDER, FG, MUTED, DIM, RED, DEEP, SUCCESS
 
@@ -33,6 +34,7 @@ class Desk:
         self.generation = 0
         self.apps, self.files, self.results = [], [], []
         self.pending_index = False
+        self.tool_result = None
         self.metrics = Metrics()
         self.snapshot = Snapshot()
         self.disk_busy = False
@@ -138,7 +140,7 @@ class Desk:
         line = tk.Frame(self.quick, bg=BG)
         line.pack(fill="x", pady=(0, self.px(8)))
         self.label(line, "Быстрый доступ", MUTED, 10).pack(side="left")
-        self.label(line, "app: · file: · cmd: · web: · sys: · run:", DIM, 9).pack(side="right")
+        self.label(line, "app: · file: · cmd: · web: · sys: · run: · = · conv:", DIM, 9).pack(side="right")
         self.cards = tk.Frame(self.quick, bg=BG)
         self.cards.pack(fill="x")
         for c in range(3):
@@ -167,6 +169,20 @@ class Desk:
         self.result_box.bind("<Button-3>", self.result_menu)
         self.result_detail = self.label(self.list_panel, "", DIM, 9, anchor="w", justify="left")
         self.result_detail.pack(fill="x", pady=(self.px(6), 0))
+
+        self.tool_panel = tk.Frame(self.pages, bg=BG)
+        self.tool_heading = self.label(self.tool_panel, "", MUTED, 10)
+        self.tool_heading.pack(anchor="w", pady=(0,self.px(8)))
+        tool_card = tk.Frame(self.tool_panel, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER,
+                             padx=self.px(16), pady=self.px(13))
+        tool_card.pack(fill="x")
+        self.tool_value = self.label(tool_card, "", FG, 25, SURFACE, "bold", anchor="w", justify="left",
+                                     wraplength=self.px(550))
+        self.tool_value.pack(fill="x")
+        self.tool_detail = self.label(tool_card, "", MUTED, 10, SURFACE, anchor="w", justify="left",
+                                      wraplength=self.px(550))
+        self.tool_detail.pack(fill="x", pady=(self.px(7),0))
+        self.tool_copy_button = self.button(self.tool_panel, "Копировать", self.copy_tool, primary=True)
 
         self.widget_divider = tk.Frame(outer, bg=BORDER, height=1)
         self.widget_divider.grid(row=3, column=0, sticky="ew", pady=(self.px(9), self.px(9)))
@@ -226,6 +242,27 @@ class Desk:
         if not hasattr(self, "quick"):
             return
         query = self.query.get().strip()
+        self.tool_result = query_tool(query)
+        if self.tool_result is not None:
+            self.quick.pack_forget()
+            self.list_panel.pack_forget()
+            self.results = []
+            self.result_box.delete(0, "end")
+            self.tool_panel.pack(fill="both", expand=True)
+            result = self.tool_result
+            self.tool_heading.configure(text=result.title)
+            if result.error:
+                self.tool_value.configure(text=result.error, fg=RED, font=self.ft(13,"bold"))
+            elif result.value:
+                self.tool_value.configure(text=result.value, fg=FG, font=self.ft(25,"bold"))
+            else:
+                self.tool_value.configure(text="Введите запрос",fg=MUTED,font=self.ft(15))
+            self.tool_detail.configure(text=result.detail)
+            self.tool_copy_button.pack_forget()
+            if result.copy_text:
+                self.tool_copy_button.pack(anchor="w",pady=(self.px(10),0))
+            return
+        self.tool_panel.pack_forget()
         if query:
             self.quick.pack_forget()
             self.list_panel.pack(fill="both", expand=True)
@@ -286,6 +323,19 @@ class Desk:
                     self.button(self.recent_line, item.name[:18], lambda a=item: self.activate(a), size=9).pack(side="left", padx=self.px(3))
             else:
                 self.label(self.recent_line, "↑ ↓  выбрать    ·    Enter  открыть", DIM, 9).pack(side="left")
+
+    def copy_tool(self):
+        result = self.tool_result
+        if result is None or not result.copy_text:
+            return "break"
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(result.copy_text)
+            self.root.update_idletasks()
+            self.status("Результат скопирован.")
+        except tk.TclError:
+            self.status("Не удалось скопировать результат.",True)
+        return "break"
 
     def show_detail(self):
         selected = self.result_box.curselection()
@@ -374,6 +424,8 @@ class Desk:
         return "break"
 
     def activate_selected(self):
+        if self.tool_result is not None:
+            return self.copy_tool()
         selected = self.result_box.curselection()
         if self.query.get().strip() and selected and selected[0] < len(self.results):
             self.activate(self.results[selected[0]])
@@ -637,7 +689,7 @@ class Settings:
         w.protocol("WM_DELETE_WINDOW", self.close)
         w.bind("<Escape>", lambda e: self.close())
         d.label(w, "Настройки", size=18, weight="bold").pack(anchor="w")
-        d.label(w, "Приложения, ярлыки, команды и поисковые папки", MUTED, 10).pack(anchor="w", pady=(0, d.px(12)))
+        d.label(w, f"DESK. {VERSION} · {PUBLISHER}", MUTED, 10).pack(anchor="w", pady=(0, d.px(12)))
 
         lists = tk.Frame(w, bg=BG)
         lists.pack(fill="both", expand=True)
