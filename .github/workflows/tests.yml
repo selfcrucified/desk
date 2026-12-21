@@ -28,3 +28,85 @@ jobs:
         run: python -m compileall -q deskapp main.py tests
       - name: Run unit and platform smoke tests
         run: python -m unittest discover -s tests -v
+
+  build-windows:
+    name: Windows x64 · portable EXE
+    if: github.event_name != 'pull_request'
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install pinned build tool
+        run: python -m pip install -r packaging/requirements-build.txt
+      - name: Build standalone executable
+        id: build
+        shell: pwsh
+        run: |
+          python packaging/build_windows.py
+          if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+          $version = python -c "from deskapp import VERSION; print(VERSION)"
+          "version=$version" >> $env:GITHUB_OUTPUT
+          $stage = Join-Path $PWD "dist/DESK-$version-Windows-x64"
+          "stage=$stage" >> $env:GITHUB_OUTPUT
+          python -m pip freeze | Out-File (Join-Path $stage "BUILD-DEPENDENCIES.txt") -Encoding utf8
+      - name: Verify frozen app in separate folder, without Python on PATH
+        timeout-minutes: 3
+        shell: pwsh
+        env:
+          STAGE: ${{ steps.build.outputs.stage }}
+          EXPECTED_VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          $smoke = Join-Path $env:RUNNER_TEMP "DESK чистая проверка"
+          New-Item -ItemType Directory -Force $smoke | Out-Null
+          $exe = Join-Path $smoke "DESK.exe"
+          Copy-Item (Join-Path $env:STAGE "DESK.exe") $exe
+          $report = Join-Path $smoke "smoke.json"
+          # The test exercises a normal Tk window and native integrations, but
+          # saves settings only to its own disposable fixture directory.
+          $oldPath = $env:PATH
+          try {
+            $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+            $process = Start-Process -FilePath $exe -ArgumentList @('--self-test', ('"' + $report + '"')) -WorkingDirectory $smoke -Wait -PassThru
+          } finally {
+            $env:PATH = $oldPath
+          }
+          if (!(Test-Path $report)) { throw "EXE produced no self-test report (exit $($process.ExitCode))" }
+          Get-Content $report -Raw -Encoding utf8
+          Copy-Item $report (Join-Path $env:STAGE "smoke.json")
+          $value = Get-Content $report -Raw -Encoding utf8 | ConvertFrom-Json
+          if ($process.ExitCode -ne 0 -or !$value.ok -or !$value.frozen -or $value.version -ne $env:EXPECTED_VERSION) {
+            throw "Frozen executable self-test failed"
+          }
+          $metadata = (Get-Item $exe).VersionInfo
+          if ($metadata.ProductVersion -ne $env:EXPECTED_VERSION -or $metadata.CompanyName -ne "HX Labs") {
+            throw "EXE metadata mismatch"
+          }
+          $original = Join-Path $env:STAGE "DESK.exe"
+          $hash = (Get-FileHash $original -Algorithm SHA256).Hash.ToLowerInvariant()
+          if (!(Get-Content (Join-Path $env:STAGE "SHA256SUMS.txt") | Select-String -SimpleMatch "$hash  DESK.exe")) {
+            throw "SHA256 mismatch"
+          }
+          if ($hash -ne (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()) {
+            throw "Tested executable differs from release file"
+          }
+          "Validated EXE SHA256: $hash"
+      - name: Upload checked portable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: DESK-${{ steps.build.outputs.version }}-Windows-x64
+          path: ${{ steps.build.outputs.stage }}
+          if-no-files-found: error
+          retention-days: 90
+      - name: Upload smoke report if verification failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DESK-smoke-failure
+          path: ${{ runner.temp }}/DESK чистая проверка/smoke.json
+          if-no-files-found: ignore
+          retention-days: 7

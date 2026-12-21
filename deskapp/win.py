@@ -92,7 +92,7 @@ def install_font(path):
         return bool(gdi.AddFontResourceExW(str(path), 0x10, None))
     return False
 
-def single_instance():
+def single_instance(activate_existing=True):
     """Return a live mutex handle in the first process; activate existing instance otherwise."""
     if not IS_WINDOWS:
         return True
@@ -100,12 +100,13 @@ def single_instance():
     if not mutex:
         raise OSError("Не удалось создать мьютекс DESK.")
     if C.get_last_error() == 183:
-        for _ in range(20):
-            hwnd = find(CLASS_NAME, None)
-            if hwnd:
-                post(hwnd, WM_OPEN_DESK, 0, 0)
-                break
-            time.sleep(.1)
+        if activate_existing:
+            for _ in range(20):
+                hwnd = find(CLASS_NAME, None)
+                if hwnd:
+                    post(hwnd, WM_OPEN_DESK, 0, 0)
+                    break
+                time.sleep(.1)
         close_handle(mutex)
         return None
     return mutex

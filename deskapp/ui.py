@@ -33,8 +33,9 @@ ASSETS = Path(__file__).resolve().parents[1] / "assets"
 
 
 class Desk:
-    def __init__(self, root):
+    def __init__(self, root, config_path=SETTINGS):
         self.root = root
+        self.config_path = config_path
         self.events = queue.Queue()
         self.stop_index = threading.Event()
         self.generation = 0
@@ -66,7 +67,7 @@ class Desk:
         self.scene_status = ""
         self.loading_error = None
         try:
-            self.config = Config.load()
+            self.config = Config.load(self.config_path)
         except (ValueError, KeyError, OSError, TypeError) as exc:
             self.config = Config()
             self.loading_error = str(exc)
@@ -249,7 +250,7 @@ class Desk:
             self.status("Сохранение заблокировано: исправь config.json.", True)
             return False
         try:
-            self.config.save()
+            self.config.save(self.config_path)
             return True
         except (OSError, ValueError, TypeError) as exc:
             self.status("Ошибка сохранения: " + str(exc), True)

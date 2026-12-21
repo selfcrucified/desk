@@ -19,6 +19,7 @@ from .widgets import DEFAULT_WIDGETS, WIDGET_REVISION, validate_widgets, upgrade
 from .scenarios import Scene, validate_scenes
 from .parameters import parameter_names
 from .personalization import PanelPrefs, ordered_pins
+from .runtime import external_process_environment
 
 HOME = Path.home()
 SETTINGS = Path(os.environ.get("LOCALAPPDATA", str(HOME / ".config"))) / "DESK" / "config.json"
@@ -323,6 +324,11 @@ def system_executable(relative):
 
 def dispatch(item):
     """Only execute an explicit configured command or selected indexed path. No shell search."""
+    with external_process_environment():
+        _dispatch(item)
+
+
+def _dispatch(item):
     if item.prompt_args:
         raise ValueError("Сначала заполни параметры команды.")
     if item.kind == "auto":

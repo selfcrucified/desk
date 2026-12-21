@@ -1,0 +1,2 @@
+# Build-time only; end users do not need Python or pip.
+PyInstaller==6.16.0

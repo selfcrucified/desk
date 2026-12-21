@@ -1,0 +1,16 @@
+VSVersionInfo(
+  ffi=FixedFileInfo(filevers=@NUMERIC@, prodvers=@NUMERIC@,
+    mask=0x3f, flags=@FLAGS@, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
+  kids=[
+    StringFileInfo([StringTable('040904b0', [
+      StringStruct('CompanyName', 'HX Labs'),
+      StringStruct('FileDescription', 'DESK. — Windows launcher'),
+      StringStruct('FileVersion', '@VERSION@'),
+      StringStruct('InternalName', 'DESK'),
+      StringStruct('OriginalFilename', 'DESK.exe'),
+      StringStruct('ProductName', 'DESK.'),
+      StringStruct('ProductVersion', '@VERSION@')
+    ])]),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)
