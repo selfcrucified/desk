@@ -18,7 +18,8 @@ from .search import parse_query, scoped_catalog, search_with_info, SCOPE_LABELS
 from .widgets import Snapshot, disk_usage
 from .widget_ui import WidgetBar, WidgetSettings
 from .scenario_ui import ScenarioSettings, confirm_plan
-from .scenarios import build_plan, run_plan, plan_preview
+from .scenarios import build_plan, run_plan, plan_preview, resolve_plan_parameters
+from .command_ui import prompt_command
 from .quicktools import query_tool
 
 from .theme import BG, SURFACE, RAISED, HOVER, BORDER, FG, MUTED, DIM, RED, DEEP, SUCCESS
@@ -346,6 +347,8 @@ class Desk:
                 text = "Параметры Windows · Ctrl+P — закрепить / открепить"
             elif item.kind == "scene":
                 text = "Запуск с подтверждением · Ctrl+P — закрепить / открепить"
+            elif item.prompt_args:
+                text = "При запуске будут запрошены параметры · " + item.target
             self.result_detail.configure(text=text[:98])
         else:
             self.result_detail.configure(text="")
@@ -447,9 +450,17 @@ class Desk:
         if not IS_WINDOWS:
             self.status("Запуск системных команд доступен только на Windows.", True)
             return
-        # Script/task launches are explicit and shown before invocation; known built-in Task Manager is safe.
+        try:
+            target = prompt_command(self, target)
+        except ValueError as exc:
+            messagebox.showerror("Команда не запущена", str(exc), parent=self.root)
+            return
+        if target is None:
+            return
+        # Show precise argument boundaries; Task Manager's default invocation needs no confirmation.
         if target.kind in ("task", "command") and not (target.id == "tasks" and target.target == "taskmgr.exe" and not target.args):
-            if not messagebox.askyesno("Выполнить команду?", f"{target.name}\n{target.target}\n{' '.join(target.args)}", parent=self.root):
+            preview = f"{target.kind}: {target.target}\n\nАргументы: " + json.dumps(list(target.args), ensure_ascii=False)
+            if not confirm_plan(self, target.name, preview, single=True):
                 return
         if target.kind == "open" and Path(target.target).suffix.casefold() in (".ps1", ".bat", ".cmd", ".exe", ".msi", ".vbs", ".js", ".py"):
             if not messagebox.askyesno("Запустить файл?", target.target, parent=self.root):
@@ -472,6 +483,9 @@ class Desk:
             return
         try:
             plan = build_plan(scene, self.configured_catalog(), self.apps, auto_target)
+            plan = resolve_plan_parameters(plan, lambda item: prompt_command(self, item))
+            if plan is None:
+                return
         except ValueError as exc:
             messagebox.showerror("Сценарий не запущен", str(exc), parent=self.root)
             return
@@ -757,6 +771,11 @@ class Settings:
 
     def remove(self):
         item = self.chosen()
+        if item:
+            used = [s.name for s in self.d.config.scenes if item.id in s.steps]
+            if used:
+                messagebox.showwarning("Команда используется", "Сначала убери действие из сценариев:\n" + "\n".join(used), parent=self.w)
+                return
         if item and messagebox.askyesno("Удалить?", f"Удалить команду «{item.name}»? Файл не будет удалён.", parent=self.w):
             old = self.d.config.items[:]
             self.d.config.items = [a for a in old if a.id != item.id]
@@ -802,6 +821,7 @@ class Settings:
         aliases = tk.StringVar(value=item.aliases if item else "")
         args = tk.StringVar(value=json.dumps(list(item.args), ensure_ascii=False) if item else "[]")
         pinned = tk.BooleanVar(value=item.pinned if item else False)
+        prompt_args = tk.BooleanVar(value=item.prompt_args if item else False)
 
         def field(row, label, var, width=45):
             d.label(ed, label, MUTED, 10).grid(row=row,column=0,sticky="w",pady=d.px(6),padx=(0,d.px(14)))
@@ -834,17 +854,20 @@ class Settings:
         field(4,"Подпись",detail)
         field(5,"Ключевые слова",aliases)
         field(6,"Аргументы JSON",args)
+        tk.Checkbutton(ed,text="Запрашивать параметры при запуске (EXE)",variable=prompt_args,bg=BG,fg=FG,
+                       activebackground=BG,activeforeground=FG,selectcolor=RAISED,font=d.ft(10),
+                       highlightthickness=0).grid(row=7,column=1,sticky="w",pady=(d.px(4),0))
         tk.Checkbutton(ed,text="Закрепить (первые 6 на главной)",variable=pinned,bg=BG,fg=FG,
                        activebackground=BG,activeforeground=FG,selectcolor=RAISED,font=d.ft(10),
-                       highlightthickness=0).grid(row=7,column=1,sticky="w",pady=d.px(8))
-        d.label(ed, "open — файл/папка/ярлык · url — сайт\ncommand — EXE/BAT/PS1 · task — существующая задача\nsystem — встроенная страница Windows (через поиск sys:)\nauto — поиск названия ярлыка; аргументы: [\"-x\", \"значение\"]", DIM, 9,
-                justify="left", wraplength=d.px(470)).grid(row=8,column=0,columnspan=2,sticky="w",pady=d.px(5))
+                       highlightthickness=0).grid(row=8,column=1,sticky="w",pady=d.px(8))
+        d.label(ed, "open — файл/папка/ярлык · url — сайт\ncommand — EXE/BAT/PS1 · task — существующая задача\nsystem — встроенная страница Windows (через поиск sys:)\nauto — поиск названия ярлыка; аргументы: [\"-x\", \"значение\"]\nПараметр — отдельная строка в JSON: [\"{файл}\"]", DIM, 9,
+                justify="left", wraplength=d.px(470)).grid(row=9,column=0,columnspan=2,sticky="w",pady=d.px(5))
 
         def save():
             try:
                 record = Item.from_dict({"id":item.id if item else new_id(), "name":name.get().strip(),
                          "kind":kind.get(),"target":target.get().strip(),"detail":detail.get().strip(),
-                         "aliases":aliases.get().strip(),"args":json.loads(args.get()),"pinned":pinned.get()})
+                         "aliases":aliases.get().strip(),"args":json.loads(args.get()),"pinned":pinned.get(),"prompt_args":prompt_args.get()})
             except (ValueError, TypeError) as exc:
                 messagebox.showerror("Проверь поля",str(exc),parent=ed)
                 return
@@ -861,7 +884,7 @@ class Settings:
             ed.destroy()
 
         bottom = tk.Frame(ed,bg=BG)
-        bottom.grid(row=9,column=0,columnspan=2,sticky="ew",pady=(d.px(10),0))
+        bottom.grid(row=10,column=0,columnspan=2,sticky="ew",pady=(d.px(10),0))
         d.button(bottom,"Отмена",ed.destroy).pack(side="left")
         d.button(bottom,"Сохранить",save,primary=True).pack(side="right")
         title.focus_set()

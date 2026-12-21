@@ -98,6 +98,19 @@ def build_plan(scene, configured, apps, auto_resolver):
     return tuple(steps)
 
 
+def resolve_plan_parameters(plan, collect):
+    """Collect all values before launch; cancellation invalidates the entire plan."""
+    result = []
+    for step in plan:
+        resolved = collect(step.target)
+        if resolved is None:
+            return None
+        if resolved.prompt_args:
+            raise ValueError("Не заполнены параметры: " + step.name)
+        result.append(PlanStep(step.name, resolved))
+    return tuple(result)
+
+
 def plan_preview(plan, delay_ms):
     """Exact per-step targets and arguments, shown before every execution."""
     lines = []

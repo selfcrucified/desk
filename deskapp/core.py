@@ -16,6 +16,7 @@ from .search import norm, rank, search
 from .system_actions import ACTIONS, open_action
 from .widgets import DEFAULT_WIDGETS, validate_widgets, normalize_drive
 from .scenarios import Scene, validate_scenes
+from .parameters import parameter_names
 
 HOME = Path.home()
 SETTINGS = Path(os.environ.get("LOCALAPPDATA", str(HOME / ".config"))) / "DESK" / "config.json"
@@ -33,6 +34,7 @@ class Item:
     aliases: str = ""
     args: tuple[str, ...] = ()
     pinned: bool = False
+    prompt_args: bool = False
 
     @classmethod
     def from_dict(cls, raw):
@@ -53,9 +55,14 @@ class Item:
             url = urlparse(raw["target"])
             if url.scheme not in ("http", "https") or not url.netloc:
                 raise ValueError("Поддерживаются ссылки HTTP и HTTPS.")
-        return cls(raw["id"], raw["name"], kind, raw["target"],
+        prompt = raw.get("prompt_args", False)
+        if type(prompt) is not bool:
+            raise ValueError("Режим параметров должен быть логическим значением.")
+        item = cls(raw["id"], raw["name"], kind, raw["target"],
                    str(raw.get("detail", "")), str(raw.get("aliases", "")),
-                   tuple(args), bool(raw.get("pinned", False)))
+                   tuple(args), bool(raw.get("pinned", False)), prompt)
+        parameter_names(item)
+        return item
 
 def system_items():
     return [Item("system-"+a.key, a.name, "system", a.key, "Параметры Windows", a.aliases) for a in ACTIONS.values()]
@@ -111,6 +118,8 @@ class Config:
                 "roots": self.roots, "recent": self.recent[:20],
                 "widgets": validate_widgets(self.widgets), "disk_drive": normalize_drive(self.disk_drive),
                 "scenes": [asdict(s) for s in validate_scenes([asdict(s) for s in self.scenes], {i.id for i in self.items})]}
+        for item in self.items:
+            parameter_names(item)
         # Atomic replacement; interrupted saves leave the old config intact.
         fd, name = tempfile.mkstemp(prefix=".desk-", suffix=".tmp", dir=path.parent)
         try:
@@ -192,6 +201,8 @@ def auto_target(item, apps):
 
 def dispatch(item):
     """Only execute an explicit configured command or selected indexed path. No shell search."""
+    if item.prompt_args:
+        raise ValueError("Сначала заполни параметры команды.")
     if item.kind == "auto":
         raise ValueError("Сначала укажите путь к приложению.")
     if item.kind == "system":

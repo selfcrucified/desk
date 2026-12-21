@@ -105,6 +105,74 @@ class WindowsUiTests(unittest.TestCase):
         self.assertEqual(d.results[0].id,"system-sound")
         self.assertEqual(d.tool_panel.winfo_manager(), "")
 
+    def test_command_parameter_cancel_and_confirmation(self):
+        from deskapp.core import Item
+        from deskapp.parameters import resolve_parameters
+        d = self.desk
+        item = Item("editor","Editor","command","notepad.exe",args=("{file}",),prompt_args=True)
+        d.config.items.append(item)
+        d.query.set("cmd:editor")
+        self.assertEqual(d.results[0],item)
+        with patch("deskapp.ui.prompt_command",return_value=None) as prompt, patch("deskapp.ui.confirm_plan") as confirm:
+            d.activate_selected()
+            prompt.assert_called_once_with(d,item)
+            confirm.assert_not_called()
+        resolved = resolve_parameters(item,{"file":"C:/a & b.txt"})
+        with patch("deskapp.ui.prompt_command",return_value=resolved), patch("deskapp.ui.confirm_plan",return_value=False) as confirm, patch("deskapp.ui.dispatch") as dispatch:
+            d.activate_selected()
+            self.assertIn('["C:/a & b.txt"]',confirm.call_args.args[2])
+            dispatch.assert_not_called()
+        self.assertEqual(d.config.items[-1],item)
+
+    def test_parameter_dialog_collects_value(self):
+        import tkinter as tk
+        from deskapp.command_ui import prompt_command
+        from deskapp.core import Item
+        item = Item("editor","Editor","command","notepad.exe",args=("{file}",),prompt_args=True)
+        errors = []
+        def complete():
+            window = next((w for w in self.root.winfo_children() if isinstance(w,tk.Toplevel) and w.title()=="DESK. · Параметры команды"),None)
+            if window is None:
+                errors.append("No parameter window")
+                return
+            try:
+                entry = next(w for w in window.winfo_children() if isinstance(w,tk.Entry))
+                entry.insert(0,"C:/a b.txt")
+                button = next(b for frame in window.winfo_children() if isinstance(frame,tk.Frame)
+                              for b in frame.winfo_children() if isinstance(b,tk.Button) and b.cget("text")=="Продолжить")
+                button.invoke()
+            except Exception as exc:
+                errors.append(str(exc))
+                window.destroy()
+        self.root.after(30,complete)
+        result = prompt_command(self.desk,item)
+        self.assertFalse(errors)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.args,("C:/a b.txt",))
+        self.assertFalse(result.prompt_args)
+
+    def test_scene_editor_filter_and_clone(self):
+        from deskapp.scenario_ui import ScenarioSettings, SceneEditor
+        from deskapp.scenarios import Scene
+        d = self.desk
+        original=Scene("scene-work","Work",("hmpg",),pinned=True)
+        d.config.scenes=[original]
+        manager=ScenarioSettings(d,self.root)
+        editor=SceneEditor(manager,None,template=original)
+        editor.window.withdraw()
+        editor.filter.set("флоу")
+        self.assertEqual([i.id for i in editor.filtered],["flow"])
+        editor.source.selection_set(0)
+        editor.add_step()
+        self.assertEqual(editor.steps,["hmpg","flow"])
+        self.assertFalse(editor.pinned.get())
+        editor.save()
+        self.assertEqual(len(d.config.scenes),2)
+        self.assertEqual(d.config.scenes[1],original)
+        self.assertEqual(d.config.scenes[0].steps,("hmpg","flow"))
+        self.assertNotEqual(d.config.scenes[0].id,original.id)
+        manager.window.destroy()
+
     def test_widget_settings_order_and_hide(self):
         from deskapp.widget_ui import WidgetSettings
         d = self.desk

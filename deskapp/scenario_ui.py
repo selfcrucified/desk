@@ -5,6 +5,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from .scenarios import Scene, MAX_SCENES, MAX_STEPS, new_scene_id
+from .search import norm
 from .theme import BG, SURFACE, RAISED, BORDER, FG, MUTED, DIM, RED, DEEP
 
 
@@ -14,15 +15,15 @@ def make_list(d, parent, width=30, height=8):
                       activestyle="none", exportselection=False, font=d.ft(11), width=width, height=height)
 
 
-def confirm_plan(d, name, preview):
+def confirm_plan(d, name, preview, *, single=False):
     result = False
     w = tk.Toplevel(d.root)
-    w.title("DESK. · Запуск сценария")
+    w.title("DESK. · Запуск команды" if single else "DESK. · Запуск сценария")
     w.configure(bg=BG, padx=d.px(18), pady=d.px(14))
     w.geometry(f"{d.px(620)}x{d.px(460)}")
     w.transient(d.root)
     d.label(w, name, size=17, weight="bold", wraplength=d.px(580), justify="left").pack(anchor="w")
-    d.label(w, "Будут последовательно запрошены следующие действия:", MUTED, 10).pack(anchor="w", pady=(0,d.px(8)))
+    d.label(w, "Будет запрошено следующее действие:" if single else "Будут последовательно запрошены следующие действия:", MUTED, 10).pack(anchor="w", pady=(0,d.px(8)))
     frame = tk.Frame(w, bg=SURFACE)
     frame.pack(fill="both", expand=True)
     text = tk.Text(frame, bg=SURFACE, fg=FG, relief="flat", font=d.ft(10), wrap="word", padx=d.px(8), pady=d.px(8))
@@ -65,6 +66,7 @@ class ScenarioSettings:
         row.pack(fill="x", pady=d.px(8))
         d.button(row, "+ Сценарий", self.add).pack(side="left")
         d.button(row, "Изменить", self.edit).pack(side="left", padx=d.px(5))
+        d.button(row, "Копия", self.duplicate).pack(side="left", padx=(0,d.px(5)))
         d.button(row, "Удалить", self.remove).pack(side="left")
         d.button(row, "Готово", w.destroy, primary=True).pack(side="right")
         self.refresh()
@@ -92,6 +94,15 @@ class ScenarioSettings:
         if scene:
             SceneEditor(self, scene)
 
+    def duplicate(self):
+        scene = self.chosen()
+        if not scene:
+            return
+        if len(self.d.config.scenes) >= MAX_SCENES:
+            messagebox.showwarning("DESK.", f"Лимит: {MAX_SCENES} сценариев.", parent=self.window)
+            return
+        SceneEditor(self, None, template=scene)
+
     def remove(self):
         scene = self.chosen()
         if not scene or not messagebox.askyesno("Удалить сценарий?", scene.name + "\nПриложения и команды останутся.", parent=self.window):
@@ -106,20 +117,21 @@ class ScenarioSettings:
 
 
 class SceneEditor:
-    def __init__(self, manager, scene):
+    def __init__(self, manager, scene, template=None):
         self.manager, self.scene, self.d = manager, scene, manager.d
         d = self.d
         self.available = d.configured_catalog()
         self.by_id = {i.id:i for i in self.available}
-        self.steps = list(scene.steps) if scene else []
+        original = scene or template
+        self.steps = list(original.steps) if original else []
         self.window = w = tk.Toplevel(manager.window)
         w.title("DESK. · Сценарий")
         w.configure(bg=BG, padx=d.px(18), pady=d.px(14))
         w.transient(manager.window)
         w.geometry(f"{d.px(720)}x{d.px(555)}")
-        self.name = tk.StringVar(value=scene.name if scene else "")
-        self.aliases = tk.StringVar(value=scene.aliases if scene else "")
-        self.delay = tk.StringVar(value=str(scene.delay_ms/1000) if scene else "0.5")
+        self.name = tk.StringVar(value=scene.name if scene else (template.name[:70]+" · копия" if template else ""))
+        self.aliases = tk.StringVar(value=original.aliases if original else "")
+        self.delay = tk.StringVar(value=str(original.delay_ms/1000) if original else "0.5")
         self.pinned = tk.BooleanVar(value=scene.pinned if scene else False)
         top = tk.Frame(w, bg=BG)
         top.pack(fill="x")
@@ -133,19 +145,25 @@ class SceneEditor:
                 field.focus_set()
         lists = tk.Frame(w, bg=BG)
         lists.pack(fill="both", expand=True, pady=d.px(12))
-        lists.columnconfigure(0,weight=1); lists.columnconfigure(1,weight=1); lists.rowconfigure(1,weight=1)
+        lists.columnconfigure(0,weight=1); lists.columnconfigure(1,weight=1); lists.rowconfigure(2,weight=1)
         d.label(lists,"Доступные действия",MUTED,10).grid(row=0,column=0,sticky="w")
         d.label(lists,"Порядок запуска",MUTED,10).grid(row=0,column=1,sticky="w",padx=(d.px(10),0))
+        self.filter = tk.StringVar(master=w)
+        source_search = tk.Entry(lists,textvariable=self.filter,bg=RAISED,fg=FG,insertbackground=RED,bd=0,
+                                 font=d.ft(10),highlightthickness=1,highlightbackground=BORDER,highlightcolor=RED)
+        source_search.grid(row=1,column=0,sticky="ew",pady=(d.px(4),0),ipady=d.px(3))
+        d.label(lists,"Фильтр по названию / ключевым словам",DIM,9).grid(row=1,column=1,sticky="w",padx=(d.px(10),0))
         self.source = make_list(d, lists, width=26)
-        self.source.grid(row=1,column=0,sticky="nsew",pady=d.px(6))
-        for item in self.available:
-            self.source.insert("end", item.name + " · " + (item.detail or item.kind))
+        self.source.grid(row=2,column=0,sticky="nsew",pady=d.px(6))
+        self.filtered = []
+        self.filter.trace_add("write",lambda *_:self.refresh_source())
+        self.refresh_source()
         self.target = make_list(d, lists, width=26)
-        self.target.grid(row=1,column=1,sticky="nsew",padx=(d.px(10),0),pady=d.px(6))
+        self.target.grid(row=2,column=1,sticky="nsew",padx=(d.px(10),0),pady=d.px(6))
         self.source.bind("<Double-Button-1>",lambda _e:self.add_step())
-        r1 = tk.Frame(lists,bg=BG); r1.grid(row=2,column=0,sticky="ew")
+        r1 = tk.Frame(lists,bg=BG); r1.grid(row=3,column=0,sticky="ew")
         d.button(r1,"Добавить →",self.add_step).pack(side="left")
-        r2 = tk.Frame(lists,bg=BG); r2.grid(row=2,column=1,sticky="ew",padx=(d.px(10),0))
+        r2 = tk.Frame(lists,bg=BG); r2.grid(row=3,column=1,sticky="ew",padx=(d.px(10),0))
         d.button(r2,"Убрать",self.remove_step).pack(side="left")
         d.button(r2,"↑",lambda:self.move(-1)).pack(side="left",padx=d.px(4))
         d.button(r2,"↓",lambda:self.move(1)).pack(side="left")
@@ -174,11 +192,19 @@ class SceneEditor:
             self.target.selection_set(selected)
             self.target.see(selected)
 
+    def refresh_source(self):
+        query = norm(self.filter.get())
+        self.filtered = [i for i in self.available if query in norm(i.name+" "+i.aliases+" "+i.detail)]
+        self.source.delete(0, "end")
+        for item in self.filtered:
+            suffix = " · параметры" if item.prompt_args else ""
+            self.source.insert("end", item.name + " · " + (item.detail or item.kind) + suffix)
+
     def add_step(self):
         selection = self.source.curselection()
         if not selection:
             return
-        item = self.available[selection[0]]
+        item = self.filtered[selection[0]]
         if item.id in self.steps:
             messagebox.showinfo("DESK.", "Действие уже в сценарии.", parent=self.window)
             return
