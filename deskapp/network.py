@@ -50,11 +50,12 @@ class NetworkReading:
 
 
 def vpn_state(adapters):
+    """Report only a Windows tunnel adapter; router/PBR routing is not inferable here."""
     if adapters is None:
         return "не определён"
     matches = [a for a in adapters if a.vpn]
     if not matches:
-        return "не определён"
+        return "выключен"
     return "адаптер UP" if any(a.oper_status == 1 for a in matches) else "адаптер DOWN"
 
 
