@@ -13,10 +13,12 @@ from urllib.parse import urlparse
 from typing import Iterable
 
 from .search import norm, rank, search
+from .system_actions import ACTIONS, open_action
+from .widgets import DEFAULT_WIDGETS, validate_widgets, normalize_drive
 
 HOME = Path.home()
 SETTINGS = Path(os.environ.get("LOCALAPPDATA", str(HOME / ".config"))) / "DESK" / "config.json"
-KINDS = {"open", "url", "command", "task", "auto", "internal"}
+KINDS = {"open", "url", "command", "task", "auto", "internal", "system"}
 MAX_FILES = 12000
 MAX_DIRS = 3000
 
@@ -44,6 +46,8 @@ class Item:
         args = raw.get("args", [])
         if not isinstance(args, (list, tuple)) or not all(isinstance(a, str) for a in args):
             raise ValueError("Аргументы должны быть списком строк.")
+        if kind == "system" and (raw["target"] not in ACTIONS or args):
+            raise ValueError("Некорректное системное действие.")
         if kind == "url":
             url = urlparse(raw["target"])
             if url.scheme not in ("http", "https") or not url.netloc:
@@ -51,6 +55,9 @@ class Item:
         return cls(raw["id"], raw["name"], kind, raw["target"],
                    str(raw.get("detail", "")), str(raw.get("aliases", "")),
                    tuple(args), bool(raw.get("pinned", False)))
+
+def system_items():
+    return [Item("system-"+a.key, a.name, "system", a.key, "Параметры Windows", a.aliases) for a in ACTIONS.values()]
 
 def defaults():
     return [
@@ -69,6 +76,8 @@ class Config:
     items: list[Item] = field(default_factory=defaults)
     roots: list[str] = field(default_factory=list)
     recent: list[str] = field(default_factory=list)
+    widgets: list[str] = field(default_factory=lambda: list(DEFAULT_WIDGETS))
+    disk_drive: str = field(default_factory=lambda: normalize_drive(os.getenv("SystemDrive", "C:")))
 
     @classmethod
     def load(cls, path=SETTINGS):
@@ -86,12 +95,15 @@ class Config:
             raise ValueError("Некорректные поисковые папки.")
         if not isinstance(recent, list) or not all(isinstance(x, str) for x in recent):
             raise ValueError("Некорректная история.")
-        return cls(items, roots, recent[:20])
+        widgets = validate_widgets(data.get("widgets", list(DEFAULT_WIDGETS)))
+        disk_drive = normalize_drive(data.get("disk_drive", os.getenv("SystemDrive", "C:")))
+        return cls(items, roots, recent[:20], widgets, disk_drive)
 
     def save(self, path=SETTINGS):
         path.parent.mkdir(parents=True, exist_ok=True)
         data = {"schema": 1, "items": [asdict(x) for x in self.items],
-                "roots": self.roots, "recent": self.recent[:20]}
+                "roots": self.roots, "recent": self.recent[:20],
+                "widgets": validate_widgets(self.widgets), "disk_drive": normalize_drive(self.disk_drive)}
         # Atomic replacement; interrupted saves leave the old config intact.
         fd, name = tempfile.mkstemp(prefix=".desk-", suffix=".tmp", dir=path.parent)
         try:
@@ -175,6 +187,11 @@ def dispatch(item):
     """Only execute an explicit configured command or selected indexed path. No shell search."""
     if item.kind == "auto":
         raise ValueError("Сначала укажите путь к приложению.")
+    if item.kind == "system":
+        if item.args:
+            raise ValueError("Системное действие не принимает аргументы.")
+        open_action(item.target)
+        return
     target = os.path.expandvars(os.path.expanduser(item.target))
     if item.kind == "url":
         parsed = urlparse(target)

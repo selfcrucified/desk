@@ -5,27 +5,21 @@ import json
 import queue
 import threading
 import time
+from datetime import datetime
 import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 from dataclasses import replace
 from pathlib import Path
 
 from . import VERSION
-from .core import Config, Item, SETTINGS, auto_target, defaults, dispatch, new_id, walk_index, windows_app_roots
+from .core import Config, Item, SETTINGS, auto_target, defaults, dispatch, new_id, system_items, walk_index, windows_app_roots
 from .win import Metrics, Tray, IS_WINDOWS, vpn_adapter_status
 from .search import parse_query, scoped_catalog, search_with_info, SCOPE_LABELS
+from .widgets import Snapshot, disk_usage
+from .widget_ui import WidgetBar, WidgetSettings
 
-BG = "#050505"
-SURFACE = "#111111"
-RAISED = "#202020"
-HOVER = "#252525"
-BORDER = "#343434"
-FG = "#F5F5F5"
-MUTED = "#C4C4C4"
-DIM = "#777777"
-RED = "#DC646E"
-DEEP = "#9D404A"
-SUCCESS = "#80D5A2"
+from .theme import BG, SURFACE, RAISED, HOVER, BORDER, FG, MUTED, DIM, RED, DEEP, SUCCESS
+
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 
 
@@ -38,7 +32,10 @@ class Desk:
         self.apps, self.files, self.results = [], [], []
         self.pending_index = False
         self.metrics = Metrics()
-        self.vpn = "не проверен"
+        self.snapshot = Snapshot()
+        self.disk_busy = False
+        self.last_disk = 0
+        self.sampled_drive = None
         self.last_vpn = 0
         self.vpn_busy = False
         self.settings_window = None
@@ -103,6 +100,7 @@ class Desk:
             w.bind("<B1-Motion>", self._drag_move)
         self.button(top, "×", self.hide, bg=BG, size=18).pack(side="right")
         self.button(top, "Настройки", self.open_settings, bg=BG).pack(side="right", padx=(0, self.px(6)))
+        self.button(top, "Система", lambda: self.query.set("sys:"), bg=BG).pack(side="right", padx=(0, self.px(6)))
         self.hotkey_label = self.label(top, "горячая клавиша…", DIM, 9)
         self.hotkey_label.pack(side="right", padx=self.px(8))
 
@@ -122,6 +120,7 @@ class Desk:
         self.entry.bind("<Down>", lambda e: self.move(1))
         self.entry.bind("<Up>", lambda e: self.move(-1))
         self.entry.bind("<Return>", lambda e: self.activate_selected())
+        self.entry.bind("<Control-p>", lambda e: self.pin_selected())
         self.query.trace_add("write", lambda *_: self.render())
 
         self.body = tk.Frame(outer, bg=BG)
@@ -134,7 +133,7 @@ class Desk:
         line = tk.Frame(self.quick, bg=BG)
         line.pack(fill="x", pady=(0, self.px(8)))
         self.label(line, "Быстрый доступ", MUTED, 10).pack(side="left")
-        self.label(line, "app: · file: · cmd: · web:", DIM, 9).pack(side="right")
+        self.label(line, "app: · file: · cmd: · web: · sys:", DIM, 9).pack(side="right")
         self.cards = tk.Frame(self.quick, bg=BG)
         self.cards.pack(fill="x")
         for c in range(3):
@@ -159,16 +158,16 @@ class Desk:
         self.result_box.bind("<<ListboxSelect>>", lambda e: self.show_detail())
         self.result_box.bind("<Double-Button-1>", lambda e: self.activate_selected())
         self.result_box.bind("<Return>", lambda e: self.activate_selected())
+        self.result_box.bind("<Control-p>", lambda e: self.pin_selected())
+        self.result_box.bind("<Button-3>", self.result_menu)
         self.result_detail = self.label(self.list_panel, "", DIM, 9, anchor="w", justify="left")
         self.result_detail.pack(fill="x", pady=(self.px(6), 0))
 
-        tk.Frame(outer, bg=BORDER, height=1).grid(row=3, column=0, sticky="ew", pady=(self.px(10), self.px(10)))
-        footer = tk.Frame(outer, bg=BG)
-        footer.grid(row=4, column=0, sticky="ew")
-        self.metric_label = self.label(footer, "CPU — · RAM —", MUTED, 10)
-        self.metric_label.pack(side="left")
-        self.vpn_label = self.label(footer, "VPN: —", DIM, 10)
-        self.vpn_label.pack(side="right")
+        self.widget_divider = tk.Frame(outer, bg=BORDER, height=1)
+        self.widget_divider.grid(row=3, column=0, sticky="ew", pady=(self.px(9), self.px(9)))
+        self.widget_bar = WidgetBar(self, outer)
+        self.widget_bar.frame.grid(row=4, column=0, sticky="ew")
+        self.rebuild_widgets(resize=False)
         self.notice = self.label(outer, "", DIM, 9, anchor="w", justify="left")
         self.notice.grid(row=5, column=0, sticky="ew", pady=(self.px(7), 0))
         outer.grid_columnconfigure(0, minsize=self.px(620))
@@ -208,8 +207,12 @@ class Desk:
             self.status("Ошибка сохранения: " + str(exc), True)
             return False
 
+    def configured_catalog(self):
+        ids = {i.id for i in self.config.items}
+        return self.config.items + [i for i in system_items() if i.id not in ids]
+
     def catalog(self):
-        return self.config.items + self.apps + self.files
+        return self.configured_catalog() + self.apps + self.files
 
     def render(self):
         if not hasattr(self, "quick"):
@@ -219,7 +222,7 @@ class Desk:
             self.quick.pack_forget()
             self.list_panel.pack(fill="both", expand=True)
             scope, terms = parse_query(query)
-            pool = scoped_catalog(self.config.items, self.apps, self.files, scope)
+            pool = scoped_catalog(self.configured_catalog(), self.apps, self.files, scope)
             found = search_with_info(pool, terms, self.config.recent)
             self.results = found.items
             self.result_box.delete(0, "end")
@@ -279,9 +282,59 @@ class Desk:
         if selected and selected[0] < len(self.results):
             item = self.results[selected[0]]
             text = item.target if item.kind != "auto" else "Автопоиск по ярлыкам · можно указать путь вручную"
+            if item.kind == "system":
+                text = "Параметры Windows · Ctrl+P — закрепить / открепить"
             self.result_detail.configure(text=text[:98])
         else:
             self.result_detail.configure(text="")
+
+    def pin_selected(self):
+        selected = self.result_box.curselection()
+        if not selected or selected[0] >= len(self.results):
+            return "break"
+        item = self.results[selected[0]]
+        if item.kind != "system":
+            return "break"
+        previous = self.config.items[:]
+        saved = next((i for i in previous if i.id == item.id), None)
+        pinned = not (saved and saved.pinned)
+        record = replace(saved or item, pinned=pinned)
+        if pinned:
+            # Place the action first so it is immediately visible among six quick cards.
+            self.config.items = [record] + [i for i in previous if i.id != item.id]
+        elif saved:
+            self.config.items = [record if i.id == item.id else i for i in previous]
+        if not self.save():
+            self.config.items = previous
+        else:
+            self.status(("Закреплено: " if pinned else "Откреплено: ") + record.name)
+        self.render()
+        for i, result in enumerate(self.results):
+            if result.id == item.id:
+                self.result_box.selection_clear(0, "end")
+                self.result_box.selection_set(i)
+                self.result_box.activate(i)
+                self.result_box.see(i)
+                self.show_detail()
+                break
+        return "break"
+
+    def result_menu(self, event):
+        if not self.results:
+            return
+        i = self.result_box.nearest(event.y)
+        bounds = self.result_box.bbox(i)
+        if not bounds or not (bounds[1] <= event.y < bounds[1] + bounds[3]) or self.results[i].kind != "system":
+            return
+        self.result_box.selection_clear(0, "end")
+        self.result_box.selection_set(i)
+        self.show_detail()
+        menu = tk.Menu(self.root, tearoff=False, bg=SURFACE, fg=FG, activebackground=DEEP, activeforeground=FG)
+        menu.add_command(label="Открепить" if self.results[i].pinned else "Закрепить в быстрый доступ", command=self.pin_selected)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
 
     def move(self, delta):
         if not self.query.get().strip():
@@ -337,6 +390,8 @@ class Desk:
         self.entry.focus_force()
         if self.settings_window and self.settings_window.winfo_exists():
             self.settings_window.lift()
+        self.snapshot.clock = datetime.now()
+        self.widget_bar.refresh()
         self.status("Введи название, файловый путь или ключевое слово.")
 
     def hide(self):
@@ -369,18 +424,48 @@ class Desk:
                     self.events.put(("index-error", gen, str(exc)))
         threading.Thread(target=worker, daemon=True, name="desk-index").start()
 
+    def rebuild_widgets(self, resize=True):
+        if self.sampled_drive != self.config.disk_drive:
+            self.snapshot.disk = None
+            self.last_disk = 0
+        self.widget_bar.rebuild()
+        if self.config.widgets:
+            self.widget_divider.grid()
+            self.widget_bar.frame.grid()
+        else:
+            self.widget_divider.grid_remove()
+            self.widget_bar.frame.grid_remove()
+        if resize:
+            self.root.update_idletasks()
+            self.root.geometry(f"{self.root.winfo_width()}x{self.root.winfo_reqheight()}")
+
     def update_status(self):
         if self.closing:
             return
         if self.root.state() != "withdrawn":
-            cpu, ram = self.metrics.read()
-            self.metric_label.configure(text=f"CPU {str(cpu)+'%' if cpu is not None else '—'}  ·  RAM {str(ram)+'%' if ram is not None else '—'}")
-            if not self.vpn_busy and time.monotonic() - self.last_vpn > 20:
+            keys = self.config.widgets
+            if "cpu" in keys or "ram" in keys:
+                self.snapshot.cpu, self.snapshot.ram = self.metrics.read()
+            self.snapshot.clock = datetime.now()
+            now = time.monotonic()
+            if "vpn" in keys and not self.vpn_busy and now - self.last_vpn > 20:
                 self.vpn_busy = True
-                self.last_vpn = time.monotonic()
+                self.last_vpn = now
                 def work():
                     self.events.put(("vpn", vpn_adapter_status()))
                 threading.Thread(target=work, daemon=True).start()
+            if "disk" in keys and not self.disk_busy and (self.sampled_drive != self.config.disk_drive or now-self.last_disk > 15):
+                self.disk_busy = True
+                drive = self.config.disk_drive
+                self.last_disk = now
+                def sample_disk():
+                    try:
+                        value = disk_usage(drive)
+                    except Exception:
+                        value = None
+                    self.events.put(("disk", drive, value))
+                threading.Thread(target=sample_disk, daemon=True).start()
+            self.widget_bar.refresh()
         self.root.after(2000, self.update_status)
 
     def poll(self):
@@ -420,9 +505,14 @@ class Desk:
                     self.status("Трей недоступен: " + event[1], True)
                 elif kind == "vpn":
                     self.vpn_busy = False
-                    self.vpn = event[1]
-                    self.vpn_label.configure(text="VPN: " + self.vpn,
-                                             fg=SUCCESS if self.vpn == "адаптер UP" else DIM)
+                    self.snapshot.vpn = event[1]
+                    self.widget_bar.refresh()
+                elif kind == "disk":
+                    self.disk_busy = False
+                    if event[1] == self.config.disk_drive:
+                        self.sampled_drive = event[1]
+                        self.snapshot.disk = event[2]
+                        self.widget_bar.refresh()
                 elif kind == "launched":
                     self.config.remember(event[1])
                     self.save()
@@ -491,6 +581,7 @@ class Settings:
         bottom = tk.Frame(w, bg=BG)
         bottom.pack(fill="x")
         d.button(bottom, "Обновить индекс", d.reindex).pack(side="left")
+        d.button(bottom, "Виджеты…", lambda: WidgetSettings(d, w)).pack(side="left", padx=d.px(6))
         d.button(bottom, "Выход из DESK", d.exit).pack(side="left", padx=d.px(6))
         d.button(bottom, "Готово", self.close, primary=True).pack(side="right")
         self.refresh()
@@ -587,7 +678,7 @@ class Settings:
         style.theme_use("clam")
         style.configure("Desk.TCombobox", fieldbackground=RAISED, background=RAISED, foreground=FG,
                         selectbackground=DEEP, selectforeground=FG, arrowcolor=FG)
-        combo = ttk.Combobox(ed, textvariable=kind, values=("open","url","command","task","auto"),
+        combo = ttk.Combobox(ed, textvariable=kind, values=("open","url","command","task","auto","system"),
                              state="readonly", style="Desk.TCombobox", font=d.ft(11))
         combo.grid(row=1,column=1,sticky="ew",pady=d.px(6))
         field(2,"Путь / URL / задача",target)
@@ -607,7 +698,7 @@ class Settings:
         tk.Checkbutton(ed,text="Закрепить (первые 6 на главной)",variable=pinned,bg=BG,fg=FG,
                        activebackground=BG,activeforeground=FG,selectcolor=RAISED,font=d.ft(10),
                        highlightthickness=0).grid(row=7,column=1,sticky="w",pady=d.px(8))
-        d.label(ed, "open — файл/папка/ярлык · url — сайт\ncommand — EXE/BAT/PS1 · task — существующая задача\nauto — поиск названия ярлыка; аргументы: [\"-x\", \"значение\"]", DIM, 9,
+        d.label(ed, "open — файл/папка/ярлык · url — сайт\ncommand — EXE/BAT/PS1 · task — существующая задача\nsystem — встроенная страница Windows (через поиск sys:)\nauto — поиск названия ярлыка; аргументы: [\"-x\", \"значение\"]", DIM, 9,
                 justify="left", wraplength=d.px(470)).grid(row=8,column=0,columnspan=2,sticky="w",pady=d.px(5))
 
         def save():

@@ -9,8 +9,9 @@ SCOPES = {
     "file": "file", "files": "file", "файл": "file", "файлы": "file",
     "cmd": "cmd", "ком": "cmd", "команда": "cmd",
     "web": "web", "сайт": "web", "ссылка": "web",
+    "sys": "sys", "сист": "sys", "система": "sys",
 }
-SCOPE_LABELS = {"app": "Программы", "file": "Файлы и папки", "cmd": "Команды", "web": "Сайты"}
+SCOPE_LABELS = {"app": "Программы", "file": "Файлы и папки", "cmd": "Команды", "web": "Сайты", "sys": "Система"}
 EN = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`"
 RU = "йцукенгшщзхъфывапролджэячсмитьбюё"
 EN_TO_RU = str.maketrans(EN, RU)
@@ -39,7 +40,9 @@ def scoped_catalog(configured, apps, files, scope=None):
         return [i for i in configured if i.kind == "open" and not
                 i.target.casefold().endswith(APP_SUFFIXES + (".url",))] + list(files)
     if scope == "cmd":
-        return [i for i in configured if i.kind in ("command", "task")]
+        return [i for i in configured if i.kind in ("command", "task", "system")]
+    if scope == "sys":
+        return [i for i in configured if i.kind == "system"]
     if scope == "web":
         return [i for i in configured if i.kind == "url" or
                 (i.kind == "open" and i.target.casefold().endswith(".url"))] + [
