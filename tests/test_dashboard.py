@@ -46,7 +46,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(out["clock"].text,"09:07")
         self.assertEqual(out["disk"].text,"5.0 ГиБ")
         self.assertEqual(out["disk"].tone,"alert")
-        self.assertEqual(out["vpn"].text,"UP")
+        self.assertEqual(out["vpn"].text,"Адаптер UP")
         self.assertEqual(out["vpn"].tone,"success")
         self.assertEqual(out["cpu"].tone,"alert")
         self.assertEqual(out["ram"].text,"52%")
@@ -54,7 +54,7 @@ class DashboardTests(unittest.TestCase):
     def test_widget_unknowns(self):
         out = readings(Snapshot(), ["cpu","ram","vpn","disk"])
         self.assertTrue(all(v.text == "—" for v in out.values()))
-        self.assertEqual(readings(Snapshot(vpn="адаптер DOWN"), ["vpn"])["vpn"].text,"DOWN")
+        self.assertEqual(readings(Snapshot(vpn="адаптер DOWN"), ["vpn"])["vpn"].text,"Адаптер DOWN")
 
     def test_disk_does_not_read_nonfixed_drive(self):
         with patch("deskapp.widgets.os.name","nt"), patch("deskapp.widgets.fixed_drives",return_value=["C:"]), patch("deskapp.widgets.shutil.disk_usage") as usage:
