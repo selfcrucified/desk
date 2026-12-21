@@ -11,8 +11,9 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import VERSION
-from .core import Config, Item, SETTINGS, auto_target, defaults, dispatch, new_id, search, walk_index, windows_app_roots
+from .core import Config, Item, SETTINGS, auto_target, defaults, dispatch, new_id, walk_index, windows_app_roots
 from .win import Metrics, Tray, IS_WINDOWS, vpn_adapter_status
+from .search import parse_query, scoped_catalog, search_with_info, SCOPE_LABELS
 
 BG = "#050505"
 SURFACE = "#111111"
@@ -133,7 +134,7 @@ class Desk:
         line = tk.Frame(self.quick, bg=BG)
         line.pack(fill="x", pady=(0, self.px(8)))
         self.label(line, "Быстрый доступ", MUTED, 10).pack(side="left")
-        self.label(line, "Введи название файла или программы", DIM, 9).pack(side="right")
+        self.label(line, "app: · file: · cmd: · web:", DIM, 9).pack(side="right")
         self.cards = tk.Frame(self.quick, bg=BG)
         self.cards.pack(fill="x")
         for c in range(3):
@@ -217,11 +218,21 @@ class Desk:
         if query:
             self.quick.pack_forget()
             self.list_panel.pack(fill="both", expand=True)
-            self.results = search(self.catalog(), query, self.config.recent)
+            scope, terms = parse_query(query)
+            pool = scoped_catalog(self.config.items, self.apps, self.files, scope)
+            found = search_with_info(pool, terms, self.config.recent)
+            self.results = found.items
             self.result_box.delete(0, "end")
             for item in self.results:
                 self.result_box.insert("end", f"  {item.name}   ·   {item.detail or item.kind}")
-            self.result_caption.configure(text=f"Найдено: {len(self.results)}" if self.results else "Ничего не найдено")
+            caption = (f"Результаты: {len(self.results)}" if self.results else "Ничего не найдено")
+            if scope:
+                caption = SCOPE_LABELS[scope] + " · " + caption
+            if found.mode == "layout":
+                caption += " · другая раскладка"
+            elif found.mode == "fuzzy":
+                caption += " · похожие совпадения"
+            self.result_caption.configure(text=caption)
             if self.results:
                 self.result_box.selection_set(0)
                 self.result_box.activate(0)

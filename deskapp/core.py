@@ -12,6 +12,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 from typing import Iterable
 
+from .search import norm, rank, search
+
 HOME = Path.home()
 SETTINGS = Path(os.environ.get("LOCALAPPDATA", str(HOME / ".config"))) / "DESK" / "config.json"
 KINDS = {"open", "url", "command", "task", "auto", "internal"}
@@ -163,44 +165,6 @@ def walk_index(roots: Iterable[str | Path], apps=False, stop=None):
                 out.append(Item(id, path.stem if apps else path.name, "open", str(path),
                                 "Приложение" if apps else ("Папка" if name in dirs else "Файл")))
     return out
-
-def norm(value):
-    return value.casefold().replace("ё", "е").strip()
-
-def rank(item, q, recent=()):
-    q = norm(q)
-    name = norm(item.name)
-    aliases = norm(item.aliases)
-    detail = norm(item.detail + " " + item.target)
-    if not q:
-        return (0 if item.id in recent else 1, recent.index(item.id) if item.id in recent else 0, name)
-    terms = q.split()
-    if name == q:
-        score = 0
-    elif name.startswith(q):
-        score = 1
-    elif all(t in name for t in terms):
-        score = 2
-    elif all(t in name + " " + aliases for t in terms):
-        score = 3
-    elif all(t in name + " " + aliases + " " + detail for t in terms):
-        score = 5
-    else:
-        return None
-    return (score, 0 if item.pinned else 1, len(name), name)
-
-def search(items, query, recent=(), limit=40):
-    seen = set()
-    ranked = []
-    for item in items:
-        if item.id in seen:
-            continue
-        seen.add(item.id)
-        key = rank(item, query, recent)
-        if key is not None:
-            ranked.append((key, item))
-    ranked.sort(key=lambda pair: pair[0])
-    return [x for _, x in ranked[:limit]]
 
 def auto_target(item, apps):
     target = norm(item.target)
