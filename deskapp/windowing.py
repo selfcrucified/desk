@@ -6,7 +6,7 @@ ShowWindowAsync, SetForegroundWindow and SetWindowPos in Microsoft Win32 documen
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import ctypes as C
 from ctypes import wintypes as W
 import os
@@ -50,6 +50,7 @@ class WindowInfo:
     resizable: bool = True
     minimized: bool = False
     maximized: bool = False
+    exe: str = ""
 
     @property
     def id(self):
@@ -72,10 +73,11 @@ class LayoutResult:
     requested: int
     total: int
     error: str = ""
+    cancelled: bool = False
 
     @property
     def success(self):
-        return not self.error and self.requested == self.total
+        return not self.cancelled and not self.error and self.requested == self.total
 
 
 def zones(area, count):
@@ -118,10 +120,12 @@ def verified(window, inspect):
     return current
 
 
-def apply_layout(plan, inspect, move):
+def apply_layout(plan, inspect, move, cancel=None):
     """Preflight every reference before moving anything; report partial placement."""
     try:
         for step in plan:
+            if cancel is not None and cancel.is_set():
+                return LayoutResult(0,len(plan),cancelled=True)
             if not verified(step.window,inspect).resizable:
                 raise RuntimeError("Окно больше не поддерживает изменение размера.")
             step.rect.checked()
@@ -129,6 +133,8 @@ def apply_layout(plan, inspect, move):
         return LayoutResult(0,len(plan),str(exc))
     count=0
     for step in plan:
+        if cancel is not None and cancel.is_set():
+            return LayoutResult(count,len(plan),cancelled=True)
         try:
             current=verified(step.window,inspect)
             if not current.resizable:
@@ -141,7 +147,7 @@ def apply_layout(plan, inspect, move):
 
 
 if IS_WINDOWS:
-    from .win import user, sig
+    from .win import user, kernel, sig, close_handle
     dwm=C.WinDLL("dwmapi.dll",use_last_error=True)
     ENUMPROC=C.WINFUNCTYPE(W.BOOL,W.HWND,W.LPARAM)
     enum_windows=sig(user,"EnumWindows",W.BOOL,ENUMPROC,W.LPARAM)
@@ -162,6 +168,8 @@ if IS_WINDOWS:
     set_pos=sig(user,"SetWindowPos",W.BOOL,W.HWND,W.HWND,C.c_int,C.c_int,C.c_int,C.c_int,W.UINT)
     get_rect=sig(user,"GetWindowRect",W.BOOL,W.HWND,C.POINTER(W.RECT))
     get_dwm=sig(dwm,"DwmGetWindowAttribute",C.c_long,W.HWND,W.DWORD,W.LPVOID,W.DWORD)
+    open_process=sig(kernel,"OpenProcess",W.HANDLE,W.DWORD,W.BOOL,W.DWORD)
+    query_image=sig(kernel,"QueryFullProcessImageNameW",W.BOOL,W.HANDLE,W.DWORD,W.LPWSTR,C.POINTER(W.DWORD))
 
     class MonitorInfo(C.Structure):
         _fields_=[("size",W.DWORD),("monitor",W.RECT),("work",W.RECT),("flags",W.DWORD)]
@@ -193,15 +201,40 @@ def inspect_window(hwnd):
                       bool(is_iconic(hwnd)),bool(is_zoomed(hwnd)))
 
 
-def list_windows():
+def process_image(pid):
+    """Read only the executable path of a visible candidate window; no elevation."""
+    if not IS_WINDOWS:
+        return ""
+    handle=open_process(0x1000,False,pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ""
+    try:
+        buffer=C.create_unicode_buffer(32768)
+        size=W.DWORD(len(buffer))
+        return buffer.value if query_image(handle,0,buffer,C.byref(size)) else ""
+    finally:
+        close_handle(handle)
+
+
+def inspect_with_image(hwnd):
+    window=inspect_window(hwnd)
+    return replace(window,exe=process_image(window.pid)) if window else None
+
+
+def list_windows(include_exe=False):
     if not IS_WINDOWS:
         return []
     found=[]
+    images={}
     @ENUMPROC
     def collect(hwnd,_lp):
         try:
             item=inspect_window(hwnd)
             if item:
+                if include_exe:
+                    if item.pid not in images:
+                        images[item.pid]=process_image(item.pid)
+                    item=replace(item,exe=images[item.pid])
                 found.append(item)
         except Exception:
             pass

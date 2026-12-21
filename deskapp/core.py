@@ -73,7 +73,7 @@ def builtin_web_items():
 
 
 def scene_items(scenes):
-    return [Item(s.id, s.name, "scene", s.id, f"Сценарий · {len(s.steps)} действ.", s.aliases, pinned=s.pinned) for s in scenes]
+    return [Item(s.id, s.name, "scene", s.id, (f"Пространство · {len(s.layout)} окна" if s.layout else f"Сценарий · {len(s.steps)} действ."), s.aliases, pinned=s.pinned) for s in scenes]
 
 def defaults():
     return [

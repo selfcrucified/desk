@@ -173,6 +173,40 @@ class WindowsUiTests(unittest.TestCase):
         self.assertNotEqual(d.config.scenes[0].id,original.id)
         manager.window.destroy()
 
+    def test_workspace_editor_saves_explicit_bindings(self):
+        from deskapp.scenario_ui import ScenarioSettings,SceneEditor
+        from deskapp.workspace_ui import WorkspaceEditor
+        from deskapp.windowing import WindowInfo
+        from deskapp.scenarios import Scene
+        from deskapp.workspaces import layout_preview
+        d=self.desk
+        manager=ScenarioSettings(d,self.root)
+        editor=SceneEditor(manager,None,template=Scene("scene-work","Work",("hmpg","files")))
+        records=[WindowInfo(1,42,1,"Private live title","ClassA",exe=r"C:\App\a.exe"),
+                 WindowInfo(2,43,1,"Window B","ClassB",exe=r"C:\App\b.exe")]
+        with patch("deskapp.workspace_ui.list_windows",return_value=records):
+            workspace=WorkspaceEditor(editor)
+        workspace.source.selection_clear(0,"end")
+        workspace.source.selection_set(0)
+        workspace.show_rule()
+        workspace.target.selection_set(0)
+        workspace.reuse.set(True)
+        workspace.bind_window()
+        workspace.source.selection_clear(0,"end")
+        workspace.source.selection_set(1)
+        workspace.show_rule()
+        workspace.target.selection_set(1)
+        workspace.hint.set("Window B")
+        workspace.bind_window()
+        workspace.save()
+        self.assertEqual(len(editor.layout),2)
+        self.assertTrue(editor.layout[0].reuse)
+        self.assertEqual(editor.layout[1].title_hint,"Window B")
+        self.assertNotIn("Private live title",layout_preview(editor.layout))
+        editor.save()
+        self.assertEqual(len(d.config.scenes[0].layout),2)
+        manager.window.destroy()
+
     def test_window_search_and_explicit_activation(self):
         from deskapp.windowing import WindowInfo
         d=self.desk

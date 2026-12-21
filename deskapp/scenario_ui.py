@@ -1,11 +1,13 @@
 """Scenario editor and non-destructive launch confirmation."""
 from __future__ import annotations
 
+from dataclasses import asdict
 import tkinter as tk
 from tkinter import messagebox, ttk
 
 from .scenarios import Scene, MAX_SCENES, MAX_STEPS, new_scene_id
 from .search import norm
+from .workspace_ui import WorkspaceEditor
 from .theme import BG, SURFACE, RAISED, BORDER, FG, MUTED, DIM, RED, DEEP
 
 
@@ -76,7 +78,7 @@ class ScenarioSettings:
     def refresh(self):
         self.listbox.delete(0, "end")
         for scene in self.d.config.scenes:
-            self.listbox.insert("end", ("● " if scene.pinned else "   ") + scene.name + f" · {len(scene.steps)}")
+            self.listbox.insert("end", ("● " if scene.pinned else "   ") + scene.name + (f" · {len(scene.layout)} окна" if scene.layout else f" · {len(scene.steps)}"))
         self.d.render()
 
     def chosen(self):
@@ -124,11 +126,12 @@ class SceneEditor:
         self.by_id = {i.id:i for i in self.available}
         original = scene or template
         self.steps = list(original.steps) if original else []
+        self.layout = original.layout if original else ()
         self.window = w = tk.Toplevel(manager.window)
         w.title("DESK. · Сценарий")
         w.configure(bg=BG, padx=d.px(18), pady=d.px(14))
         w.transient(manager.window)
-        w.geometry(f"{d.px(720)}x{d.px(555)}")
+        w.geometry(f"{d.px(720)}x{d.px(595)}")
         self.name = tk.StringVar(value=scene.name if scene else (template.name[:70]+" · копия" if template else ""))
         self.aliases = tk.StringVar(value=original.aliases if original else "")
         self.delay = tk.StringVar(value=str(original.delay_ms/1000) if original else "0.5")
@@ -173,7 +176,13 @@ class SceneEditor:
         entry.pack(side="left",padx=d.px(8),ipady=d.px(4))
         tk.Checkbutton(settings,text="Закрепить на главной",variable=self.pinned,bg=BG,fg=FG,activebackground=BG,
                        activeforeground=FG,selectcolor=RAISED,font=d.ft(10),highlightthickness=0).pack(side="right")
-        d.label(w,"Пауза не означает ожидание загрузки программы. Все действия показываются перед запуском.",DIM,9,
+        workspace_row=tk.Frame(w,bg=BG)
+        workspace_row.pack(fill="x",pady=(d.px(9),0))
+        d.button(workspace_row,"Рабочее пространство…",self.edit_workspace).pack(side="left")
+        self.layout_label=d.label(workspace_row,"",MUTED,10)
+        self.layout_label.pack(side="left",padx=d.px(8))
+        self.refresh_layout_label()
+        d.label(w,"Пауза не означает ожидание загрузки программы. Для пространства DESK ждёт окна после запуска.",DIM,9,
                 wraplength=d.px(680),justify="left").pack(anchor="w",pady=d.px(9))
         bottom = tk.Frame(w,bg=BG); bottom.pack(fill="x")
         d.button(bottom,"Отмена",self.close).pack(side="left")
@@ -191,6 +200,15 @@ class SceneEditor:
         if selected is not None and 0 <= selected < len(self.steps):
             self.target.selection_set(selected)
             self.target.see(selected)
+
+    def refresh_layout_label(self):
+        self.layout_label.configure(text=f"Привязок: {len(self.layout)}" if self.layout else "Без раскладки")
+
+    def edit_workspace(self):
+        if len(self.steps)<2:
+            messagebox.showinfo("DESK.","Добавь хотя бы два действия в сценарий.",parent=self.window)
+            return
+        WorkspaceEditor(self)
 
     def refresh_source(self):
         query = norm(self.filter.get())
@@ -217,7 +235,10 @@ class SceneEditor:
     def remove_step(self):
         s = self.target.curselection()
         if s:
-            self.steps.pop(s[0]); self.refresh(min(s[0],len(self.steps)-1))
+            removed=self.steps.pop(s[0])
+            self.layout=tuple(r for r in self.layout if r.step_id!=removed)
+            self.refresh_layout_label()
+            self.refresh(min(s[0],len(self.steps)-1))
 
     def move(self, delta):
         s = self.target.curselection()
@@ -239,7 +260,8 @@ class SceneEditor:
             if not 0 <= seconds <= 5:
                 raise ValueError("Пауза: от 0 до 5 секунд.")
             scene = Scene.from_dict({"id":self.scene.id if self.scene else new_scene_id(),"name":self.name.get(),
-                                     "aliases":self.aliases.get(),"steps":self.steps,"delay_ms":round(seconds*1000),"pinned":self.pinned.get()})
+                                     "aliases":self.aliases.get(),"steps":self.steps,"delay_ms":round(seconds*1000),"pinned":self.pinned.get(),
+                                     "layout":[asdict(r) for r in self.layout]})
         except (ValueError,TypeError,OverflowError) as exc:
             messagebox.showerror("Проверь сценарий",str(exc),parent=self.window)
             return

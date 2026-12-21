@@ -19,10 +19,11 @@ from .search import parse_query, scoped_catalog, search_with_info, SCOPE_LABELS
 from .widgets import Snapshot, disk_usage
 from .widget_ui import WidgetBar, WidgetSettings
 from .scenario_ui import ScenarioSettings, confirm_plan
-from .scenarios import build_plan, run_plan, plan_preview, resolve_plan_parameters
+from .scenarios import build_plan, run_plan, run_workspace, plan_preview, resolve_plan_parameters
+from .workspaces import layout_preview
 from .command_ui import prompt_command
 from .quicktools import query_tool
-from .windowing import ACTIONS as WINDOW_ACTIONS, list_windows, perform, build_layout, monitor_workarea, apply_layout, inspect_window, place_window, LayoutResult
+from .windowing import ACTIONS as WINDOW_ACTIONS, list_windows, perform, build_layout, monitor_workarea, apply_layout, inspect_window, inspect_with_image, place_window, LayoutResult
 from .window_ui import WindowLayoutDialog, window_label
 
 from .theme import BG, SURFACE, RAISED, HOVER, BORDER, FG, MUTED, DIM, RED, DEEP, SUCCESS
@@ -581,7 +582,10 @@ class Desk:
         except ValueError as exc:
             messagebox.showerror("Сценарий не запущен", str(exc), parent=self.root)
             return
-        if not confirm_plan(self, scene.name, plan_preview(plan, scene.delay_ms)):
+        preview=plan_preview(plan,scene.delay_ms)
+        if scene.layout:
+            preview+="\n\n"+layout_preview(scene.layout,{s.step_id:s.name for s in plan})
+        if not confirm_plan(self, scene.name, preview):
             return
         self.scene_running = True
         self.scene_cancel = threading.Event()
@@ -591,8 +595,13 @@ class Desk:
         self.resize_to_content()
         cancel = self.scene_cancel
         def worker():
-            result = run_plan(plan, dispatch, scene.delay_ms, cancel,
-                              lambda done,total,name: self.events.put(("scene-progress",done,total,name)))
+            progress=lambda done,total,name:self.events.put(("scene-progress",done,total,name))
+            if scene.layout:
+                result=run_workspace(scene,plan,dispatch,lambda:list_windows(include_exe=True),
+                                     monitor_workarea,inspect_with_image,place_window,cancel,progress,
+                                     lambda phase:self.events.put(("scene-phase",phase)))
+            else:
+                result=run_plan(plan,dispatch,scene.delay_ms,cancel,progress)
             self.events.put(("scene-done", scene.id, result))
         threading.Thread(target=worker, daemon=True, name="desk-scene").start()
 
@@ -770,6 +779,10 @@ class Desk:
                         messagebox.showwarning("DESK. · Окна",
                             f"Действий запрошено: {result.requested}/{result.total}\n{result.error}",
                             parent=self.root)
+                elif kind == "scene-phase":
+                    if not self.scene_cancel.is_set():
+                        self.scene_status=event[1]
+                        self.status(self.scene_status)
                 elif kind == "scene-progress":
                     if not self.scene_cancel.is_set():
                         self.scene_status = f"Сценарий: {event[1]}/{event[2]} · {event[3]}"
@@ -783,13 +796,19 @@ class Desk:
                         self.config.remember(event[1])
                         self.save()
                         self.render()
-                        self.status(f"Сценарий завершён: {result.completed}/{result.total}")
+                        summary=f"Сценарий завершён: {result.completed}/{result.total}"
+                        if result.layout_total:
+                            summary+=f" · окон {result.placed}/{result.layout_total} · повторно использовано {result.reused}"
+                        self.status(summary)
                         self.hide()
                     elif result.cancelled:
-                        self.status(f"Отменено: запущено {result.completed}/{result.total}")
+                        self.status(f"Отменено: шаги {result.completed}/{result.total} · окна {result.placed}/{result.layout_total}")
                     else:
                         self.status(f"Ошибка сценария: {result.completed}/{result.total}", True)
-                        messagebox.showerror("Сценарий остановлен", f"Запущено: {result.completed}/{result.total}\n{result.failed_name}: {result.error}", parent=self.root)
+                        summary=f"Обработано шагов: {result.completed}/{result.total}\n"
+                        if result.layout_total:
+                            summary+=f"Переиспользовано: {result.reused}\nЗапрошено размещений: {result.placed}/{result.layout_total}\n"
+                        messagebox.showerror("Сценарий остановлен", summary+f"{result.failed_name}: {result.error}", parent=self.root)
                 elif kind == "launched":
                     self.config.remember(event[1])
                     self.save()

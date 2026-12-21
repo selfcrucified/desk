@@ -1,9 +1,11 @@
 """Explicit multi-launch scenarios; no scheduler, shell expansion or nested scenarios."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import threading
 import uuid
+from .workspaces import WindowRule, validate_rules, select_reused, wait_for_windows
+from .windowing import build_layout, apply_layout
 
 MAX_SCENES = 30
 MAX_STEPS = 12
@@ -18,6 +20,7 @@ class Scene:
     aliases: str = ""
     delay_ms: int = 500
     pinned: bool = False
+    layout: tuple[WindowRule, ...] = ()
 
     @classmethod
     def from_dict(cls, raw):
@@ -38,7 +41,8 @@ class Scene:
         aliases = raw.get("aliases", "")
         if not isinstance(aliases, str) or len(aliases) > 300:
             raise ValueError("Ключевые слова должны быть строкой до 300 символов.")
-        return cls(ident, name.strip(), tuple(steps), aliases.strip(), delay, bool(raw.get("pinned", False)))
+        layout = validate_rules(raw.get("layout", []), steps)
+        return cls(ident, name.strip(), tuple(steps), aliases.strip(), delay, bool(raw.get("pinned", False)), layout)
 
 
 def new_scene_id():
@@ -59,6 +63,7 @@ def validate_scenes(raw, occupied=()):
 class PlanStep:
     name: str
     target: object
+    step_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -68,10 +73,13 @@ class SceneResult:
     cancelled: bool = False
     failed_name: str = ""
     error: str = ""
+    reused: int = 0
+    placed: int = 0
+    layout_total: int = 0
 
     @property
     def success(self):
-        return not self.cancelled and not self.error and self.completed == self.total
+        return not self.cancelled and not self.error and self.completed == self.total and self.placed == self.layout_total
 
 
 def build_plan(scene, configured, apps, auto_resolver):
@@ -90,7 +98,7 @@ def build_plan(scene, configured, apps, auto_resolver):
         elif resolved.kind not in ALLOWED_KINDS:
             problems.append(f"Недопустимое действие: {item.name}")
         else:
-            steps.append(PlanStep(item.name, resolved))
+            steps.append(PlanStep(item.name, resolved, ident))
     if problems:
         raise ValueError("\n".join(problems))
     if not steps:
@@ -107,7 +115,7 @@ def resolve_plan_parameters(plan, collect):
             return None
         if resolved.prompt_args:
             raise ValueError("Не заполнены параметры: " + step.name)
-        result.append(PlanStep(step.name, resolved))
+        result.append(PlanStep(step.name, resolved, step.step_id))
     return tuple(result)
 
 
@@ -124,20 +132,62 @@ def plan_preview(plan, delay_ms):
     return "\n\n".join(lines)
 
 
-def run_plan(plan, dispatch, delay_ms=500, cancel=None, progress=None):
+def run_plan(plan, dispatch, delay_ms=500, cancel=None, progress=None, reuse_ids=()):
     """Sequential submissions; stop on first failure or cancellation between launches."""
     cancel = cancel if cancel is not None else threading.Event()
-    count, total = 0, len(plan)
+    count, total, reused = 0, len(plan), 0
     for step in plan:
         if cancel.is_set():
-            return SceneResult(count, total, cancelled=True)
+            return SceneResult(count, total, cancelled=True, reused=reused)
+        reused_step = step.step_id in reuse_ids
         try:
-            dispatch(step.target)
+            if reused_step:
+                reused += 1
+            else:
+                dispatch(step.target)
         except Exception as exc:
-            return SceneResult(count, total, failed_name=step.name, error=str(exc) or type(exc).__name__)
+            return SceneResult(count, total, failed_name=step.name, error=str(exc) or type(exc).__name__, reused=reused)
         count += 1
         if progress:
-            progress(count, total, step.name)
+            progress(count, total, step.name + (" · уже открыто" if reused_step else ""))
         if count < total and cancel.wait(delay_ms/1000):
-            return SceneResult(count, total, cancelled=True)
-    return SceneResult(count, total)
+            return SceneResult(count, total, cancelled=True, reused=reused)
+    return SceneResult(count, total, reused=reused)
+
+
+def run_workspace(scene, plan, dispatch, scan, monitor, inspect, move, cancel=None, progress=None, phase=None, **wait_options):
+    """Run configured actions; only then place an entirely resolved set of distinct windows."""
+    cancel = cancel if cancel is not None else threading.Event()
+    total = len(scene.layout)
+    if not total:
+        return run_plan(plan,dispatch,scene.delay_ms,cancel,progress)
+    if cancel.is_set():
+        return SceneResult(0,len(plan),cancelled=True,layout_total=total)
+    try:
+        reused = select_reused(scene.layout,scan()) if any(r.reuse for r in scene.layout) else {}
+    except Exception as exc:
+        return SceneResult(0,len(plan),failed_name="Рабочее пространство",error=str(exc),layout_total=total)
+    result = run_plan(plan,dispatch,scene.delay_ms,cancel,progress,reuse_ids=reused)
+    result = replace(result,layout_total=total)
+    if result.cancelled or result.error:
+        return result
+    if phase:
+        phase("Ожидаю окна для раскладки…")
+    try:
+        windows,error = wait_for_windows(scene.layout,scan,cancel,reused=reused,**wait_options)
+        if cancel.is_set():
+            return replace(result,cancelled=True)
+        if windows is None:
+            return replace(result,failed_name="Раскладка",error=error or "Окна не найдены.")
+        placement = build_layout(windows,monitor(windows[0]))
+        by_handle = {w.hwnd:rule for w,rule in zip(windows,scene.layout)}
+        def checked_inspect(hwnd):
+            candidate=inspect(hwnd)
+            return candidate if candidate is not None and by_handle[hwnd].matches(candidate) else None
+        if phase:
+            phase("Размещаю окна…")
+        placed=apply_layout(placement,checked_inspect,move,cancel)
+        return replace(result,placed=placed.requested,cancelled=placed.cancelled,
+                       failed_name="Раскладка" if placed.error else "",error=placed.error)
+    except Exception as exc:
+        return replace(result,failed_name="Раскладка",error=str(exc) or type(exc).__name__)
