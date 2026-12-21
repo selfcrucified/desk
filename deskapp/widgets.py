@@ -6,7 +6,7 @@ import os
 import re
 import shutil
 
-WIDGET_LABELS = {"cpu": "CPU", "ram": "RAM", "disk": "Свободно на диске", "vpn": "VPN · адаптер",
+WIDGET_LABELS = {"cpu": "CPU", "ram": "RAM", "disk": "Свободно на диске", "vpn": "VPN · Windows",
                  "network": "Интернет · ОС", "rx": "↓ Мбит/с", "tx": "↑ Мбит/с", "clock": "Время"}
 DEFAULT_WIDGETS = ("cpu", "ram", "disk", "vpn", "network", "rx", "tx", "clock")
 WIDGET_REVISION = 2
@@ -88,7 +88,7 @@ def readings(snapshot, keys, drive="C:"):
             out[key] = WidgetValue(label, "—" if value is None else f"{value}%",
                                    "alert" if value is not None and value >= 90 else "normal")
         elif key == "vpn":
-            value, tone = {"адаптер UP": ("UP", "success"), "адаптер DOWN": ("DOWN", "muted")}.get(snapshot.vpn, ("—", "muted"))
+            value, tone = {"адаптер UP": ("Адаптер UP", "success"), "адаптер DOWN": ("Адаптер DOWN", "muted"), "выключен": ("Выкл", "muted")}.get(snapshot.vpn, ("—", "muted"))
             out[key] = WidgetValue(label, value, tone)
         elif key == "network":
             value, tone = {"internet": ("Онлайн", "success"), "local": ("Только LAN", "alert"),
