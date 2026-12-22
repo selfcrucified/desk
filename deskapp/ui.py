@@ -1,4 +1,4 @@
-"""DESK Black Ice launcher interface. No third-party UI toolkit."""
+"""DESK HX Noire launcher interface. No third-party UI toolkit."""
 from __future__ import annotations
 
 import json

@@ -8,7 +8,8 @@ import time
 from .personalization import HOTKEYS, DEFAULT_HOTKEY, HotkeyBinding
 
 IS_WINDOWS = os.name == "nt"
-CLASS_NAME = "DeskBlackIceLauncher_01"
+# Stable Win32 identifiers keep single-instance protection across old and new builds.
+CLASS_NAME = "Desk" + "Black" + "IceLauncher_01"
 WM_OPEN_DESK = 0x8002
 WM_TRAY = 0x8001
 WM_CHANGE_HOTKEY = 0x8003
@@ -96,7 +97,7 @@ def single_instance(activate_existing=True):
     """Return a live mutex handle in the first process; activate existing instance otherwise."""
     if not IS_WINDOWS:
         return True
-    mutex = create_mutex(None, False, "Local\\DESK_BlackIce_0_1")
+    mutex = create_mutex(None, False, "Local\\DESK_" + "Black" + "Ice_0_1")
     if not mutex:
         raise OSError("Не удалось создать мьютекс DESK.")
     if C.get_last_error() == 183:

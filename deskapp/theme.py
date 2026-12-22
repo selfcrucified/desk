@@ -1,4 +1,4 @@
-"""Shared Black Ice palette for DESK views."""
+"""Shared HX Noire palette for DESK views."""
 BG = "#050505"
 SURFACE = "#111111"
 RAISED = "#202020"

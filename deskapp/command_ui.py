@@ -1,4 +1,4 @@
-"""Black Ice dialog for ephemeral command parameters."""
+"""HX Noire dialog for ephemeral command parameters."""
 from __future__ import annotations
 
 import tkinter as tk

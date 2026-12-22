@@ -83,7 +83,7 @@ jobs:
             throw "Frozen executable self-test failed"
           }
           $metadata = (Get-Item $exe).VersionInfo
-          if ($metadata.ProductVersion -ne $env:EXPECTED_VERSION -or $metadata.CompanyName -ne "HEX BUREAU") {
+          if ($metadata.ProductVersion -ne $env:EXPECTED_VERSION -or $metadata.CompanyName -ne "HX Bureau") {
             throw "EXE metadata mismatch"
           }
           $original = Join-Path $env:STAGE "DESK.exe"

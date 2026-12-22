@@ -1,4 +1,4 @@
-# DESK. 1.0.0 — HEX BUREAU
+# DESK. 1.0.0 — HX Bureau
 
 Переносимая сборка для Windows 11 x64.
 
