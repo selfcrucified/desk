@@ -2,7 +2,7 @@
 
 <img src="./assets/desk.png" width="100" alt="DESK. 1.0.0">
 
-# DESK. 1.0.0
+# DESK.
 
 **A compact Windows launcher and workspace manager.**
 
