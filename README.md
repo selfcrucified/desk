@@ -1,6 +1,14 @@
+<div align="center">
+
+<img src="./assets/desk.png" width="100" alt="DESK. 1.0.0">
+
 # DESK. 1.0.0
 
-**HX Bureau**
+**A compact Windows launcher and workspace manager.**
+
+HX Bureau · HX Noire
+
+</div>
 
 Локальный компактный лаунчер для Windows 11 в палитре HX Noire. Проект не требует сети, сторонних Python-пакетов, административных прав или установки служб. Автономная сборка для Windows x64 включает Python, Tcl/Tk и ресурсы. Для Tk/GDI используются встроенные статические экземпляры Inter Variable (Regular 400 и Bold 700, optical size 14), зарегистрированные только внутри процесса под именем HX Inter UI. Они созданы из исходного InterVariable.ttf; оригинал и OFL сохранены. Self-test проверяет выбор реальных начертаний Inter в EXE, а не только наличие файла. Для запуска из исходников нужен Python 3.11+ с Tkinter.
 
