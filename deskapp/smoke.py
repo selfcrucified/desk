@@ -40,8 +40,6 @@ def run_self_test(report_path):
             for name in ("desk.ico", "InterVariable.ttf", "OFL.txt", *STATIC_FACES):
                 if not (ASSETS / name).is_file():
                     raise RuntimeError("Missing bundled resource: " + name)
-            if not (ASSETS / "shunt" / "shunt-desktop.gif").is_file():
-                raise RuntimeError("Missing bundled Shunt animation.")
             if not install_ui_fonts():
                 raise RuntimeError("Private font registration failed.")
             root = tk.Tk()
@@ -67,8 +65,6 @@ def run_self_test(report_path):
                     if desk.loading_error or not desk.tray.hwnd or not (desk.tray.hotkey or desk.tray.has_icon):
                         raise RuntimeError("The tray/hotkey or configuration failed to initialize.")
                     root.iconbitmap(str(ASSETS / "desk.ico"))
-                    if desk.shunt_label is None or not desk.shunt_label.cget("image"):
-                        raise RuntimeError("Shunt mascot failed to load.")
                     regular = font.Font(root=root, family=desk.family, size=11).actual()
                     bold = font.Font(root=root, family=desk.family, size=13, weight="bold").actual()
                     if (desk.family != UI_FAMILY or regular["family"] != UI_FAMILY or

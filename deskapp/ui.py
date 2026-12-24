@@ -29,7 +29,6 @@ from .window_ui import WindowLayoutDialog, window_label
 
 from .theme import BG, SURFACE, RAISED, HOVER, BORDER, FG, MUTED, DIM, RED, DEEP, SUCCESS
 from .font_assets import ASSETS, choose_ui_family
-from .shunt import make_shunt
 
 
 
@@ -123,9 +122,6 @@ class Desk:
         brand.pack(side="left")
         self.label(brand, "DESK", size=26, weight="bold").pack(side="left")
         self.label(brand, ".", color=RED, size=26, weight="bold").pack(side="left")
-        self.shunt_label = make_shunt(brand, ASSETS / "shunt" / "shunt-desktop.gif", BG)
-        if self.shunt_label is not None:
-            self.shunt_label.pack(side="left", padx=(self.px(8), 0))
         for w in (top, brand, *brand.winfo_children()):
             w.bind("<ButtonPress-1>", self._drag_start)
             w.bind("<B1-Motion>", self._drag_move)
